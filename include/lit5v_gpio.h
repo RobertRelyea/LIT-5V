@@ -1,74 +1,93 @@
+#ifndef LIT5V_GPIO_H
+#define LIT5V_GPIO_H
+
 /**
-   Header defines and gpio convenience functions for the LIT-5V.
+ * Header defines and GPIO convenience functions for LIT-5V (Protoboard Configuration).
  */
 
 #include "pico/stdlib.h"
 #include "hardware/gpio.h"
 #include "hardware/pwm.h"
 #include "hardware/adc.h"
-
-// TODO Enums might make these much more readable
+#include "hardware/i2c.h"
 
 //// Inputs
 // Tonearm Positioning
-#define POS_REST_PIN 16
-#define POS_LEADIN_PIN 4
-#define POS_STOP_PIN 6
-// Tonearm Tracking
-#define TRACK_IN_PIN 27
-#define TRACK_OUT_PIN 28
-// TODO: Is there some library function to look these up?
-#define TRACK_IN_ADC 1
-#define TRACK_OUT_ADC 2
-// Tonearm lift
-#define LIFT_UP_PIN 17
-#define LIFT_DOWN_PIN 18
+#define POS_REST_PIN    16   // Microswitch: pulled up, active LOW
+#define POS_LEADIN_PIN  4    // Photodiode: disable pulls, active HIGH
+#define POS_STOP_PIN    6    // Photodiode: disable pulls, active HIGH
+
+// Tonearm Tracking Photodiodes
+#define TRACK_IN_PIN    27   // ADC Channel 1
+#define TRACK_OUT_PIN   28   // ADC Channel 2
+#define TRACK_IN_ADC    1
+#define TRACK_OUT_ADC   2
+
+// Tonearm Lift Position Switches
+#define LIFT_UP_PIN     17   // Microswitch: pulled up, active LOW
+#define LIFT_DOWN_PIN   18   // Microswitch: pulled up, active LOW
 
 //// Outputs
-// Tonearm Transport
-#define TRANS_FWD_PIN 19
-#define TRANS_REV_PIN 20
+// Tonearm Transport Motor (H-Bridge)
+#define TRANS_FWD_PIN   19
+#define TRANS_REV_PIN   20
 
-// Tonearm Lift
-#define LIFT_FWD_PIN 21
-#define LIFT_REV_PIN 22
+// Tonearm Lift Motor (H-Bridge)
+#define LIFT_FWD_PIN    21
+#define LIFT_REV_PIN    22
+
+// Turntable Platter Drive Motor
+#define TT_FWD_PIN      14   // PWM output to platter motor (PWM Slice 7, Channel A)
 
 //// Buttons
-// Lift/cue
-#define CTRL_SPEED_PIN 7
-#define CTRL_REPEAT_PIN 8
-#define CTRL_START_PIN 9
-#define CTRL_CUE_PIN 10
-#define CTRL_STOP_PIN 11
+#define CTRL_SPEED_PIN  7    // Speed button (33 1/3 vs 45 RPM)
+#define CTRL_REPEAT_PIN 8    // Repeat button
+#define CTRL_START_PIN  9    // Start button
+#define CTRL_CUE_PIN    10   // Cue/Lift button
+#define CTRL_STOP_PIN   11   // Stop button
 
-//// LEDs
-#define LED_LEADIN_PIN 2
-#define LED_SINGLE_PIN 3
-#define LED_END_PIN 5
-#define LED_TT_PIN 26
+//// LEDs / Optical Illuminators
+#define LED_LEADIN_PIN  2    // LP lead-in IR illuminator LED (Active HIGH)
+#define LED_SINGLE_PIN  3    // 7" single IR illuminator LED (Active HIGH)
+#define LED_END_PIN     5    // End-of-record IR illuminator LED (Active HIGH)
+#define LED_TT_PIN      26   // Platter strobe illuminator LED (PWM 60Hz 10%)
 
-uint32_t pwm_set_freq_duty(uint slice_num,
-                           uint chan,uint32_t f, int d);
+//// AS5600 Magnetic Encoder (I2C)
+// Configured on i2c0: GPIO 12 (SDA, pin 16) and GPIO 13 (SCL, pin 17)
+// Adjacent to GND on pin 18 and Platter Motor PWM on GPIO 14 (pin 19)
+#define AS5600_I2C_INST     i2c0
+#define AS5600_SDA_PIN      12
+#define AS5600_SCL_PIN      13
+#define AS5600_I2C_BAUDRATE 400000
 
-void handle_pin_event(uint32_t events, bool* pin_bool);
+//// PWM Frequencies
+#define MOTOR_PWM_FREQ_HZ   20000 // 20 kHz for transport & lift motors
+#define PLATTER_PWM_FREQ_HZ 40000 // 40 kHz ultrasonic for platter motor
 
+// PWM Utility
+uint32_t pwm_set_freq_duty(uint slice_num, uint chan, uint32_t f, int d);
+
+// Motor Actuation
 void set_motor_pwm(uint32_t duty_cycle, bool direction, uint fwd_pin, uint rev_pin);
-
 void set_tonearm_transport_dc(uint32_t duty_cycle, bool direction);
-
 void set_tonearm_lift_dc(uint32_t duty_cycle, bool direction);
+void set_turntable_dc(uint32_t duty_cycle);
+void set_turntable_duty(float duty_pct);
 
-void init_tonearm_tracking_gpio();
+// Sensor Queries (accounting for protoboard active polarities)
+bool is_pos_rest_active(void);
+bool is_pos_leadin_active(void);
+bool is_pos_stop_active(void);
+bool is_lift_up_active(void);
+bool is_lift_down_active(void);
+int32_t get_tracking_error(void);
 
-void init_tonearm_lift_gpio(bool* down_pin_bool, bool* up_pin_bool);
+// Subsystem Initializers
+void init_all_gpio(void);
+void init_turntable_gpio(void);
+void init_tonearm_tracking_gpio(void);
+void init_tonearm_lift_gpio(void);
+void init_tonearm_transport_gpio(void);
+void init_led_gpio(void);
 
-void init_tonearm_transport_gpio(bool* rest_pin_bool,
-                                 bool* stop_pin_bool,
-                                 bool* lp_pin_bool);
-
-void init_control_gpio(bool* cue_pin_bool,
-                       bool* start_pin_bool,
-                       bool* stop_pin_bool,
-                       bool* repeat_pin_bool);
-
-void init_led_gpio();
+#endif // LIT5V_GPIO_H

@@ -1,24 +1,40 @@
 #include "lit5v_gpio.h"
 
-uint32_t pwm_set_freq_duty(uint slice_num,
-                           uint chan,uint32_t f, int d)
+// Cached PWM wraps for efficient duty updates without reconfiguring timers
+static uint32_t platter_pwm_wrap = 0;
+static uint platter_slice_num = 0;
+static uint platter_channel = 0;
+
+static uint32_t transport_pwm_wrap = 0;
+static uint transport_fwd_slice = 0;
+static uint transport_fwd_chan = 0;
+static uint transport_rev_slice = 0;
+static uint transport_rev_chan = 0;
+
+static uint32_t lift_pwm_wrap = 0;
+static uint lift_fwd_slice = 0;
+static uint lift_fwd_chan = 0;
+static uint lift_rev_slice = 0;
+static uint lift_rev_chan = 0;
+
+uint32_t pwm_set_freq_duty(uint slice_num, uint chan, uint32_t f, int d)
 {
     uint32_t clock = 125000000;
     uint32_t divider16 = clock / f / 4096 + (clock % (f * 4096) != 0);
     if (divider16 / 16 == 0)
         divider16 = 16;
     uint32_t wrap = clock * 16 / divider16 / f - 1;
-    pwm_set_clkdiv_int_frac(slice_num, divider16/16,
-                            divider16 & 0xF);
+    pwm_set_clkdiv_int_frac(slice_num, divider16 / 16, divider16 & 0xF);
     pwm_set_wrap(slice_num, wrap);
+    if (d < 0) d = 0;
+    if (d > 100) d = 100;
     pwm_set_chan_level(slice_num, chan, wrap * d / 100);
     return wrap;
 }
 
 void set_motor_pwm(uint32_t duty_cycle, bool direction, uint fwd_pin, uint rev_pin)
 {
-    uint32_t fwd_dc = 0;
-    uint32_t rev_dc = 0;
+    if (duty_cycle > 100) duty_cycle = 100;
 
     uint forward_slice_num = pwm_gpio_to_slice_num(fwd_pin);
     uint forward_channel = pwm_gpio_to_channel(fwd_pin);
@@ -26,35 +42,54 @@ void set_motor_pwm(uint32_t duty_cycle, bool direction, uint fwd_pin, uint rev_p
     uint reverse_slice_num = pwm_gpio_to_slice_num(rev_pin);
     uint reverse_channel = pwm_gpio_to_channel(rev_pin);
 
-    if (direction)
-    {
-        fwd_dc = duty_cycle;
-        rev_dc = 0;
-    }
-    else
-    {
-        fwd_dc = 0;
-        rev_dc = duty_cycle;
-    }
+    uint32_t fwd_dc = direction ? duty_cycle : 0;
+    uint32_t rev_dc = direction ? 0 : duty_cycle;
 
-    // PWM freq for motor controls should be at or above audible range (20KHz)
-    pwm_set_freq_duty(forward_slice_num, forward_channel, 20000, fwd_dc);
-    pwm_set_freq_duty(reverse_slice_num, reverse_channel, 20000, rev_dc);
+    pwm_set_freq_duty(forward_slice_num, forward_channel, MOTOR_PWM_FREQ_HZ, fwd_dc);
+    pwm_set_freq_duty(reverse_slice_num, reverse_channel, MOTOR_PWM_FREQ_HZ, rev_dc);
 }
 
-// Convenience function for tonearm transport motor
 void set_tonearm_transport_dc(uint32_t duty_cycle, bool direction)
 {
     set_motor_pwm(duty_cycle, direction, TRANS_FWD_PIN, TRANS_REV_PIN);
 }
 
-// Convenience function for tonearm list motor
 void set_tonearm_lift_dc(uint32_t duty_cycle, bool direction)
 {
     set_motor_pwm(duty_cycle, direction, LIFT_FWD_PIN, LIFT_REV_PIN);
 }
 
-void init_tonearm_tracking_gpio()
+void set_turntable_dc(uint32_t duty_cycle)
+{
+    set_turntable_duty((float)duty_cycle);
+}
+
+void set_turntable_duty(float duty_pct)
+{
+    if (duty_pct < 0.0f) duty_pct = 0.0f;
+    if (duty_pct > 100.0f) duty_pct = 100.0f;
+
+    if (platter_pwm_wrap == 0) {
+        platter_pwm_wrap = pwm_set_freq_duty(platter_slice_num, platter_channel, PLATTER_PWM_FREQ_HZ, 0);
+    }
+
+    uint32_t level = (uint32_t)((float)platter_pwm_wrap * (duty_pct / 100.0f) + 0.5f);
+    if (level > platter_pwm_wrap) level = platter_pwm_wrap;
+    pwm_set_chan_level(platter_slice_num, platter_channel, level);
+}
+
+void init_turntable_gpio(void)
+{
+    gpio_set_function(TT_FWD_PIN, GPIO_FUNC_PWM);
+    platter_slice_num = pwm_gpio_to_slice_num(TT_FWD_PIN);
+    platter_channel = pwm_gpio_to_channel(TT_FWD_PIN);
+
+    // 40 kHz ultrasonic PWM
+    platter_pwm_wrap = pwm_set_freq_duty(platter_slice_num, platter_channel, PLATTER_PWM_FREQ_HZ, 0);
+    pwm_set_enabled(platter_slice_num, true);
+}
+
+void init_tonearm_tracking_gpio(void)
 {
     adc_init();
 
@@ -65,125 +100,81 @@ void init_tonearm_tracking_gpio()
     gpio_pull_down(TRACK_OUT_PIN);
 }
 
-void init_tonearm_lift_gpio(bool* down_pin_bool, bool* up_pin_bool)
+int32_t get_tracking_error(void)
 {
-    //// Tonearm Lift
-    // Set up lift motor control pwm pins
+    adc_select_input(TRACK_IN_ADC);
+    int32_t track_in_val = (int32_t)adc_read();
+    adc_select_input(TRACK_OUT_ADC);
+    int32_t track_out_val = (int32_t)adc_read();
+
+    return track_in_val - track_out_val;
+}
+
+void init_tonearm_lift_gpio(void)
+{
+    // Lift motor PWM pins (H-Bridge on GPIO 21 & 22)
     gpio_set_function(LIFT_FWD_PIN, GPIO_FUNC_PWM);
     gpio_set_function(LIFT_REV_PIN, GPIO_FUNC_PWM);
 
-    // Find out which PWM slice is connected for both outputs
-    uint forward_slice_num = pwm_gpio_to_slice_num(LIFT_FWD_PIN);
-    uint reverse_slice_num = pwm_gpio_to_slice_num(LIFT_REV_PIN);
+    lift_fwd_slice = pwm_gpio_to_slice_num(LIFT_FWD_PIN);
+    lift_fwd_chan = pwm_gpio_to_channel(LIFT_FWD_PIN);
+    lift_rev_slice = pwm_gpio_to_slice_num(LIFT_REV_PIN);
+    lift_rev_chan = pwm_gpio_to_channel(LIFT_REV_PIN);
 
-    // Set the PWM running
-    pwm_set_enabled(forward_slice_num, true);
-    pwm_set_enabled(reverse_slice_num, true);
+    lift_pwm_wrap = pwm_set_freq_duty(lift_fwd_slice, lift_fwd_chan, MOTOR_PWM_FREQ_HZ, 0);
+    pwm_set_freq_duty(lift_rev_slice, lift_rev_chan, MOTOR_PWM_FREQ_HZ, 0);
 
-    // Set up tonearm transport positioning GPIO
-    // Set up rest microswitch pin
+    pwm_set_enabled(lift_fwd_slice, true);
+    pwm_set_enabled(lift_rev_slice, true);
+
+    // Limit switches (Protoboard: Pulled UP, Active LOW)
     gpio_init(LIFT_UP_PIN);
     gpio_set_dir(LIFT_UP_PIN, GPIO_IN);
     gpio_pull_up(LIFT_UP_PIN);
     gpio_set_slew_rate(LIFT_UP_PIN, GPIO_SLEW_RATE_SLOW);
-    gpio_set_irq_enabled(LIFT_UP_PIN, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, true);
-    if (!gpio_get(LIFT_UP_PIN))
-        *up_pin_bool = true;
 
-    // Set up transport stop photodiode pin
     gpio_init(LIFT_DOWN_PIN);
     gpio_set_dir(LIFT_DOWN_PIN, GPIO_IN);
     gpio_pull_up(LIFT_DOWN_PIN);
     gpio_set_slew_rate(LIFT_DOWN_PIN, GPIO_SLEW_RATE_SLOW);
-    gpio_set_irq_enabled(LIFT_DOWN_PIN, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, true);
-    if (!gpio_get(LIFT_DOWN_PIN))
-        *down_pin_bool = true;
 }
 
-void init_tonearm_transport_gpio(bool* rest_pin_bool,
-                                 bool* stop_pin_bool,
-                                 bool* leadin_pin_bool)
+void init_tonearm_transport_gpio(void)
 {
-    //// Tonearm transport
-    // Set up transport motor control pwm pins
+    // Transport motor PWM pins (H-Bridge on GPIO 19 & 20)
     gpio_set_function(TRANS_FWD_PIN, GPIO_FUNC_PWM);
     gpio_set_function(TRANS_REV_PIN, GPIO_FUNC_PWM);
 
-    // Find out which PWM slice is connected for both outputs
-    uint forward_slice_num = pwm_gpio_to_slice_num(TRANS_FWD_PIN);
-    uint reverse_slice_num = pwm_gpio_to_slice_num(TRANS_REV_PIN);
+    transport_fwd_slice = pwm_gpio_to_slice_num(TRANS_FWD_PIN);
+    transport_fwd_chan = pwm_gpio_to_channel(TRANS_FWD_PIN);
+    transport_rev_slice = pwm_gpio_to_slice_num(TRANS_REV_PIN);
+    transport_rev_chan = pwm_gpio_to_channel(TRANS_REV_PIN);
 
-    // Set the PWM running
-    pwm_set_enabled(forward_slice_num, true);
-    pwm_set_enabled(reverse_slice_num, true);
+    transport_pwm_wrap = pwm_set_freq_duty(transport_fwd_slice, transport_fwd_chan, MOTOR_PWM_FREQ_HZ, 0);
+    pwm_set_freq_duty(transport_rev_slice, transport_rev_chan, MOTOR_PWM_FREQ_HZ, 0);
 
-    // Set up tonearm transport positioning GPIO
-    // Set up rest microswitch pin
+    pwm_set_enabled(transport_fwd_slice, true);
+    pwm_set_enabled(transport_rev_slice, true);
+
+    // Rest position switch (Protoboard: Pulled UP, Active LOW on GPIO 16)
     gpio_init(POS_REST_PIN);
     gpio_set_dir(POS_REST_PIN, GPIO_IN);
     gpio_pull_up(POS_REST_PIN);
-    gpio_set_irq_enabled(POS_REST_PIN, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, true);
-    if (!gpio_get(POS_REST_PIN))
-        *rest_pin_bool = true;
 
-    // Set up transport stop photodiode pin
+    // Stop photodiode (Protoboard: Active HIGH on GPIO 6)
     gpio_init(POS_STOP_PIN);
     gpio_set_dir(POS_STOP_PIN, GPIO_IN);
     gpio_disable_pulls(POS_STOP_PIN);
-    gpio_set_irq_enabled(POS_STOP_PIN, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, true);
-    if (gpio_get(POS_STOP_PIN))
-        *stop_pin_bool = true;
 
-    // Set up transport LP lead-in photodiode pin
+    // Lead-in photodiode (Protoboard: Active HIGH on GPIO 4)
     gpio_init(POS_LEADIN_PIN);
     gpio_set_dir(POS_LEADIN_PIN, GPIO_IN);
     gpio_disable_pulls(POS_LEADIN_PIN);
-    gpio_set_irq_enabled(POS_LEADIN_PIN, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, true);
-    if (gpio_get(POS_LEADIN_PIN))
-        *leadin_pin_bool = true;
 }
 
-// Set up control button GPIO
-void init_control_gpio(bool* cue_pin_bool,
-                       bool* start_pin_bool,
-                       bool* stop_pin_bool,
-                       bool* repeat_pin_bool)
+void init_led_gpio(void)
 {
-    // Set up cue/lift button
-    gpio_init(CTRL_CUE_PIN);
-    gpio_set_dir(CTRL_CUE_PIN, GPIO_IN);
-    gpio_pull_down(CTRL_CUE_PIN);
-    gpio_set_irq_enabled(CTRL_CUE_PIN, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, true);
-    if (gpio_get(CTRL_CUE_PIN))
-        *cue_pin_bool = true;
-
-    // Set up start button
-    gpio_init(CTRL_START_PIN);
-    gpio_set_dir(CTRL_START_PIN, GPIO_IN);
-    gpio_pull_down(CTRL_START_PIN);
-    gpio_set_irq_enabled(CTRL_START_PIN, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, true);
-    if (gpio_get(CTRL_START_PIN))
-        *start_pin_bool = true;
-
-    // Set up stop button
-    gpio_init(CTRL_STOP_PIN);
-    gpio_set_dir(CTRL_STOP_PIN, GPIO_IN);
-    gpio_pull_down(CTRL_STOP_PIN);
-    gpio_set_irq_enabled(CTRL_STOP_PIN, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, true);
-    if (gpio_get(CTRL_STOP_PIN))
-        *stop_pin_bool = true;
-
-    // Set up repeat button
-    gpio_init(CTRL_REPEAT_PIN);
-    gpio_set_dir(CTRL_REPEAT_PIN, GPIO_IN);
-    gpio_pull_down(CTRL_REPEAT_PIN);
-    gpio_set_irq_enabled(CTRL_REPEAT_PIN, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, true);
-    if (gpio_get(CTRL_REPEAT_PIN))
-        *repeat_pin_bool = true;
-}
-
-void init_led_gpio()
-{
+    // Power optical sensor illuminator LEDs
     gpio_init(LED_LEADIN_PIN);
     gpio_set_dir(LED_LEADIN_PIN, GPIO_OUT);
     gpio_put(LED_LEADIN_PIN, 1);
@@ -196,10 +187,45 @@ void init_led_gpio()
     gpio_set_dir(LED_END_PIN, GPIO_OUT);
     gpio_put(LED_END_PIN, 1);
 
+    // Platter speed strobe illuminator LED (60 Hz PWM @ 10% duty)
     gpio_init(LED_TT_PIN);
     gpio_set_function(LED_TT_PIN, GPIO_FUNC_PWM);
     uint slice_num = pwm_gpio_to_slice_num(LED_TT_PIN);
     uint channel = pwm_gpio_to_channel(LED_TT_PIN);
     pwm_set_enabled(slice_num, true);
     pwm_set_freq_duty(slice_num, channel, 60, 10);
+}
+
+bool is_pos_rest_active(void)
+{
+    return !gpio_get(POS_REST_PIN); // Active LOW on protoboard
+}
+
+bool is_pos_leadin_active(void)
+{
+    return gpio_get(POS_LEADIN_PIN); // Active HIGH
+}
+
+bool is_pos_stop_active(void)
+{
+    return gpio_get(POS_STOP_PIN); // Active HIGH
+}
+
+bool is_lift_up_active(void)
+{
+    return !gpio_get(LIFT_UP_PIN); // Active LOW on protoboard
+}
+
+bool is_lift_down_active(void)
+{
+    return !gpio_get(LIFT_DOWN_PIN); // Active LOW on protoboard
+}
+
+void init_all_gpio(void)
+{
+    init_led_gpio();
+    init_turntable_gpio();
+    init_tonearm_lift_gpio();
+    init_tonearm_transport_gpio();
+    init_tonearm_tracking_gpio();
 }

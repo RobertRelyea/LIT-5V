@@ -1,0 +1,339 @@
+#include "turntable_fsm.h"
+#include "lit5v_gpio.h"
+#include "platter_control.h"
+#include <stdio.h>
+
+#define TIMEOUT_LIFT_MS      6000  // Max allowed time for tonearm lift motor
+#define TIMEOUT_SEEK_MS      15000 // Max allowed time for tonearm transport seek
+#define TIMEOUT_RETURN_MS    15000 // Max allowed time for tonearm transport return
+
+static turntable_state_t current_state = FSM_STATE_REST_DOWN;
+static turntable_state_t next_state_after_raise = FSM_STATE_REST_UP;
+static turntable_state_t next_state_after_lower = FSM_STATE_REST_DOWN;
+
+static uint32_t state_time_ms = 0;
+static bool repeat_enabled = false;
+static uint32_t leadin_bias_ms = DEFAULT_LEADIN_BIAS_MS;
+static uint32_t leadin_bias_elapsed_ms = 0;
+static bool leadin_sensor_latched = false;
+static int32_t tracking_zero_offset = 0;
+static bool tracking_zeroed_this_drop = false;
+
+static const char* state_names[] = {
+    "REST_DOWN",
+    "REST_UP",
+    "STARTING",
+    "LIFT_RAISING",
+    "LIFT_LOWERING",
+    "SEEK_LEADIN",
+    "PLAYING",
+    "CUED_UP",
+    "RETURNING_LIFT",
+    "RETURNING_MOVE",
+    "RETURNING_LOWER",
+    "REPEAT_SEEK",
+    "FAULT"
+};
+
+const char* turntable_fsm_get_state_name(turntable_state_t state)
+{
+    if ((size_t)state < sizeof(state_names) / sizeof(state_names[0])) {
+        return state_names[state];
+    }
+    return "UNKNOWN";
+}
+
+static void transition_to(turntable_state_t new_state)
+{
+    printf("[FSM] %s -> %s\n", turntable_fsm_get_state_name(current_state),
+                               turntable_fsm_get_state_name(new_state));
+    current_state = new_state;
+    state_time_ms = 0;
+    leadin_bias_elapsed_ms = 0;
+    leadin_sensor_latched = false;
+    tracking_zeroed_this_drop = false;
+}
+
+void turntable_fsm_zero_tracking(void)
+{
+    int32_t sum = 0;
+    for (int i = 0; i < 16; i++) {
+        sum += get_tracking_error();
+    }
+    tracking_zero_offset = sum / 16;
+    printf("[FSM] Auto-zeroed tracking sensor offset: %ld\n", (long)tracking_zero_offset);
+}
+
+int32_t turntable_fsm_get_tracking_offset(void)
+{
+    return tracking_zero_offset;
+}
+
+int32_t turntable_fsm_get_centered_tracking_error(void)
+{
+    return get_tracking_error() - tracking_zero_offset;
+}
+
+static void trigger_fault(const char* reason)
+{
+    printf("[FSM ERROR] %s! Entering FAULT safe shutdown.\n", reason);
+    set_tonearm_transport_dc(0, true);
+    set_tonearm_lift_dc(0, true);
+    platter_control_enable(false);
+    transition_to(FSM_STATE_FAULT);
+}
+
+static void start_lift_raising(turntable_state_t destination)
+{
+    next_state_after_raise = destination;
+    set_tonearm_lift_dc(80, true);
+    transition_to(FSM_STATE_LIFT_RAISING);
+}
+
+static void start_lift_lowering(turntable_state_t destination)
+{
+    next_state_after_lower = destination;
+    set_tonearm_lift_dc(65, false);
+    transition_to(FSM_STATE_LIFT_LOWERING);
+}
+
+void turntable_fsm_init(void)
+{
+    current_state = FSM_STATE_REST_DOWN;
+    state_time_ms = 0;
+    repeat_enabled = false;
+
+    // Ensure all motors are off initially
+    set_tonearm_transport_dc(0, true);
+    set_tonearm_lift_dc(0, true);
+    platter_control_enable(false);
+
+    // Initial tracking sensor zero reference
+    turntable_fsm_zero_tracking();
+
+    // Check physical sensors at startup
+    if (!is_pos_rest_active()) {
+        printf("[FSM] Tonearm not on rest post at startup. Initiating safe return...\n");
+        start_lift_raising(FSM_STATE_RETURNING_MOVE);
+    } else {
+        printf("[FSM] Initialized at REST_DOWN.\n");
+    }
+}
+
+void turntable_fsm_handle_event(tt_event_t event)
+{
+    if (event == EVT_NONE) return;
+
+    // Global events applicable across states
+    if (event == EVT_BTN_REPEAT_PRESS) {
+        repeat_enabled = !repeat_enabled;
+        printf("[FSM] Repeat: %s\n", repeat_enabled ? "ENABLED" : "DISABLED");
+        return;
+    }
+
+    if (event == EVT_SPEED_TOGGLE) {
+        platter_control_toggle_speed();
+        return;
+    }
+
+    switch (current_state) {
+    case FSM_STATE_REST_DOWN:
+        if (event == EVT_BTN_START_PRESS) {
+            platter_control_enable(true);
+            start_lift_raising(FSM_STATE_SEEK_LEADIN);
+        } else if (event == EVT_BTN_CUE_PRESS) {
+            start_lift_raising(FSM_STATE_REST_UP);
+        }
+        break;
+
+    case FSM_STATE_REST_UP:
+        if (event == EVT_BTN_START_PRESS) {
+            platter_control_enable(true);
+            set_tonearm_transport_dc(80, true);
+            transition_to(FSM_STATE_SEEK_LEADIN);
+        } else if (event == EVT_BTN_CUE_PRESS || event == EVT_BTN_STOP_PRESS) {
+            start_lift_lowering(FSM_STATE_REST_DOWN);
+        }
+        break;
+
+    case FSM_STATE_PLAYING:
+        if (event == EVT_BTN_STOP_PRESS) {
+            set_tonearm_transport_dc(0, true);
+            start_lift_raising(FSM_STATE_RETURNING_MOVE);
+        } else if (event == EVT_BTN_CUE_PRESS) {
+            set_tonearm_transport_dc(0, true);
+            start_lift_raising(FSM_STATE_CUED_UP);
+        }
+        break;
+
+    case FSM_STATE_CUED_UP:
+        if (event == EVT_BTN_CUE_PRESS) {
+            set_tonearm_transport_dc(0, true);
+            start_lift_lowering(FSM_STATE_PLAYING);
+        } else if (event == EVT_BTN_STOP_PRESS) {
+            set_tonearm_transport_dc(0, true);
+            transition_to(FSM_STATE_RETURNING_MOVE);
+        }
+        break;
+
+    case FSM_STATE_SEEK_LEADIN:
+    case FSM_STATE_REPEAT_SEEK:
+        if (event == EVT_BTN_STOP_PRESS) {
+            set_tonearm_transport_dc(0, true);
+            transition_to(FSM_STATE_RETURNING_MOVE);
+        }
+        break;
+
+    case FSM_STATE_FAULT:
+        if (event == EVT_BTN_STOP_PRESS) {
+            printf("[FSM] Clearing fault, returning to safe rest.\n");
+            start_lift_raising(FSM_STATE_RETURNING_MOVE);
+        }
+        break;
+
+    default:
+        break;
+    }
+}
+
+void turntable_fsm_tick(uint32_t dt_ms)
+{
+    state_time_ms += dt_ms;
+
+    switch (current_state) {
+    case FSM_STATE_LIFT_RAISING:
+        if (is_lift_up_active()) {
+            set_tonearm_lift_dc(0, true);
+            if (next_state_after_raise == FSM_STATE_SEEK_LEADIN) {
+                set_tonearm_transport_dc(80, true);
+            } else if (next_state_after_raise == FSM_STATE_RETURNING_MOVE) {
+                set_tonearm_transport_dc(80, false);
+            }
+            transition_to(next_state_after_raise);
+        } else if (state_time_ms > TIMEOUT_LIFT_MS) {
+            trigger_fault("Lift raising timeout");
+        }
+        break;
+
+    case FSM_STATE_LIFT_LOWERING:
+        // Auto-zero tracking sensor 250 ms after carriage stops, while stylus is still aloft
+        if (next_state_after_lower == FSM_STATE_PLAYING &&
+            !tracking_zeroed_this_drop &&
+            state_time_ms >= 250) {
+            turntable_fsm_zero_tracking();
+            tracking_zeroed_this_drop = true;
+        }
+        if (is_lift_down_active()) {
+            set_tonearm_lift_dc(0, true);
+            transition_to(next_state_after_lower);
+        } else if (state_time_ms > TIMEOUT_LIFT_MS) {
+            trigger_fault("Lift lowering timeout");
+        }
+        break;
+
+    case FSM_STATE_SEEK_LEADIN:
+        if (!leadin_sensor_latched && is_pos_leadin_active()) {
+            leadin_sensor_latched = true;
+            leadin_bias_elapsed_ms = 0;
+        }
+        if (leadin_sensor_latched) {
+            if (leadin_bias_elapsed_ms >= leadin_bias_ms) {
+                set_tonearm_transport_dc(0, true);
+                start_lift_lowering(FSM_STATE_PLAYING);
+            } else {
+                leadin_bias_elapsed_ms += dt_ms;
+            }
+        } else if (state_time_ms > TIMEOUT_SEEK_MS) {
+            trigger_fault("Lead-in seek timeout");
+        }
+        break;
+
+    case FSM_STATE_PLAYING:
+        // Check for end of record
+        if (is_pos_stop_active()) {
+            set_tonearm_transport_dc(0, true);
+            if (repeat_enabled) {
+                printf("[FSM] End of record. Repeat active -> Returning to leadin.\n");
+                start_lift_raising(FSM_STATE_REPEAT_SEEK);
+            } else {
+                printf("[FSM] End of record. Auto-returning tonearm...\n");
+                start_lift_raising(FSM_STATE_RETURNING_MOVE);
+            }
+            break;
+        }
+
+        // Closed-loop tonearm tracking relative to auto-zeroed center
+        {
+            int32_t centered_error = turntable_fsm_get_centered_tracking_error();
+            int32_t scaled_error = centered_error / 40;
+
+            if (scaled_error > 1) {
+                set_tonearm_transport_dc((uint32_t)(scaled_error + 30), true);
+            } else if (scaled_error < -1) {
+                set_tonearm_transport_dc((uint32_t)(-scaled_error + 30), false);
+            } else {
+                set_tonearm_transport_dc(0, true); // Deadband within +-79 ADC counts
+            }
+        }
+        break;
+
+    case FSM_STATE_CUED_UP:
+        // Manual jog while paused over record
+        if (is_start_button_down() && !is_pos_stop_active()) {
+            set_tonearm_transport_dc(60, true);  // Jog forward (inward)
+        } else if (is_stop_button_down()) {
+            set_tonearm_transport_dc(60, false); // Jog backward (outward)
+        } else {
+            set_tonearm_transport_dc(0, true);   // Stopped
+        }
+        break;
+
+    case FSM_STATE_RETURNING_MOVE:
+        if (is_pos_rest_active()) {
+            set_tonearm_transport_dc(0, true);
+            platter_control_enable(false);
+            start_lift_lowering(FSM_STATE_REST_DOWN);
+        } else if (state_time_ms > TIMEOUT_RETURN_MS) {
+            trigger_fault("Return transport timeout");
+        }
+        break;
+
+    case FSM_STATE_REPEAT_SEEK:
+        // Move backward until we reach or pass lead-in
+        if (is_pos_leadin_active()) {
+            set_tonearm_transport_dc(0, true);
+            start_lift_lowering(FSM_STATE_PLAYING);
+        } else {
+            set_tonearm_transport_dc(80, false);
+            if (state_time_ms > TIMEOUT_RETURN_MS) {
+                trigger_fault("Repeat seek timeout");
+            }
+        }
+        break;
+
+    default:
+        break;
+    }
+}
+
+turntable_state_t turntable_fsm_get_state(void)
+{
+    return current_state;
+}
+
+bool turntable_fsm_is_repeat_enabled(void)
+{
+    return repeat_enabled;
+}
+
+void turntable_fsm_set_leadin_bias_ms(uint32_t bias_ms)
+{
+    if (bias_ms > 3000) bias_ms = 3000;
+    leadin_bias_ms = bias_ms;
+    printf("[FSM] Lead-in inward bias set to: %lu ms\n", (unsigned long)leadin_bias_ms);
+}
+
+uint32_t turntable_fsm_get_leadin_bias_ms(void)
+{
+    return leadin_bias_ms;
+}

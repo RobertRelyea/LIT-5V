@@ -1,330 +1,181 @@
 /**
- * Main for LIT-5V
+ * Main application for LIT-5V turntable revitalization.
+ * Controls tonearm positioning, tracking, and closed-loop platter speed.
+ * Includes interactive serial console for live gear ratio tuning and calibration.
  */
 
-#include <stdio.h>
 #include "pico/stdlib.h"
-
 #include "lit5v_gpio.h"
+#include "button_events.h"
+#include "as5600.h"
+#include "platter_control.h"
+#include "turntable_fsm.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
-// TODO: Handle these state variables in a better way, probably some encapsulating class
-// Tonearm positioning
-bool pos_rest_pin_high = false;
-bool pos_leadin_pin_high = false;
-bool pos_stop_pin_high = false;
+#define FAST_SAMPLE_MS 2  // 500 Hz encoder sampling (up to 15,000 RPM unaliased)
+#define LOOP_PERIOD_MS 10 // 100 Hz control & FSM loop
 
-// Cue/lift
-bool up_pin_high = false;
-bool down_pin_high = false;
-
-// Control buttons
-bool ctrl_cue_pin_high = false;
-bool ctrl_start_pin_high = false;
-bool ctrl_stop_pin_high = false;
-bool ctrl_repeat_pin_high = false;
-
-bool ctrl_repeat_bool = false;
-
-typedef enum
+static void print_help(void)
 {
-    rest_down=0, // At the resting position, tonearm down
-    rest_up,     // At the resting position, tonearm up
-    seek_leadin, // Moving lifted tonearm to leadin position
-    over_leadin, // Tonearm over leadin position
-    playing,     // Tonearm down at/after leadin position
-    manual_seek, // Tonearm up between leadin and end positions
-    end,         // Tonearm up at end position
-    seek_repeat, // Tonearm moving back to leadin position
-    seek_rest,   // Tonearm moving back to rest position
-    unknown
-} tt_states;
+    printf("\n--- LIT-5V Live Tuning Commands ---\n");
+    printf("  + / -       : Nudge reduction ratio by +/- 0.1\n");
+    printf("  } / {       : Nudge reduction ratio by +/- 0.01\n");
+    printf("  r <value>   : Set reduction ratio directly (e.g. 'r 41.16')\n");
+    printf("  cal <rpm>   : Calibrate ratio using observed platter RPM (e.g. 'cal 31.8')\n");
+    printf("  save        : Save current reduction ratio to persistent flash\n");
+    printf("  b <ms>      : Set lead-in inward bias time in ms (default: 200)\n");
+    printf("  kp <val>    : Set platter PI proportional gain (default: 0.015)\n");
+    printf("  ki <val>    : Set platter PI integral gain (default: 0.012)\n");
+    printf("  z           : Manually re-zero tonearm tracking sensor offset\n");
+    printf("  s           : Toggle target speed (33 1/3 vs 45 RPM)\n");
+    printf("  d <pct>     : Set manual open-loop duty cycle (e.g. 'd 40')\n");
+    printf("  cl          : Resume closed-loop PI speed control\n");
+    printf("  m           : Toggle platter motor on/off directly\n");
+    printf("  ? or help   : Show this help menu\n");
+    printf("------------------------------------\n\n");
+}
 
-
-// Todo: Debounce these inputs somehow, also make less gross
-void gpio_callback(uint gpio, uint32_t events)
+static void process_serial_input(void)
 {
-    switch(gpio)
-    {
-    case POS_REST_PIN:
-        pos_rest_pin_high = !gpio_get(POS_REST_PIN);
-        break;
-    case POS_LEADIN_PIN:
-        pos_leadin_pin_high = gpio_get(POS_LEADIN_PIN);
-        break;
-    case POS_STOP_PIN:
-        pos_stop_pin_high = gpio_get(POS_STOP_PIN);
-        break;
-    case LIFT_UP_PIN:
-        up_pin_high = !gpio_get(LIFT_UP_PIN);
-        break;
-    case LIFT_DOWN_PIN:
-        down_pin_high = !gpio_get(LIFT_DOWN_PIN);
-        break;
-    case CTRL_CUE_PIN:
-        ctrl_cue_pin_high = gpio_get(CTRL_CUE_PIN);
-        break;
-    case CTRL_START_PIN:
-        ctrl_start_pin_high = gpio_get(CTRL_START_PIN);
-        break;
-    case CTRL_STOP_PIN:
-        ctrl_stop_pin_high = gpio_get(CTRL_STOP_PIN);
-        break;
-    case CTRL_REPEAT_PIN:
-        ctrl_repeat_pin_high = gpio_get(CTRL_REPEAT_PIN);
-        if (ctrl_repeat_pin_high)
-        {
-            ctrl_repeat_bool = !ctrl_repeat_bool;
-            printf("Repeat: %d\n", ctrl_repeat_bool);
+    static char line_buf[64];
+    static size_t buf_pos = 0;
+
+    int c = getchar_timeout_us(0);
+    while (c != PICO_ERROR_TIMEOUT) {
+        if (c == '\r' || c == '\n') {
+            if (buf_pos > 0) {
+                line_buf[buf_pos] = '\0';
+
+                // Process line command
+                if (strcmp(line_buf, "help") == 0 || strcmp(line_buf, "?") == 0) {
+                    print_help();
+                } else if (strcmp(line_buf, "save") == 0) {
+                    platter_control_save_ratio();
+                } else if (strcmp(line_buf, "z") == 0) {
+                    turntable_fsm_zero_tracking();
+                } else if (strcmp(line_buf, "s") == 0) {
+                    platter_control_toggle_speed();
+                } else if (strcmp(line_buf, "m") == 0) {
+                    platter_control_enable(!platter_control_is_enabled());
+                } else if (strcmp(line_buf, "cl") == 0) {
+                    platter_control_set_closed_loop(true);
+                } else if (strncmp(line_buf, "r ", 2) == 0) {
+                    float r = (float)atof(&line_buf[2]);
+                    if (r > 0.1f) platter_control_set_reduction_ratio(r);
+                } else if (strncmp(line_buf, "cal ", 4) == 0) {
+                    float observed = (float)atof(&line_buf[4]);
+                    platter_control_calibrate_ratio(observed);
+                } else if (strncmp(line_buf, "d ", 2) == 0) {
+                    float d = (float)atof(&line_buf[2]);
+                    platter_control_set_manual_duty(d);
+                } else if (strncmp(line_buf, "b ", 2) == 0) {
+                    int b = atoi(&line_buf[2]);
+                    if (b >= 0) turntable_fsm_set_leadin_bias_ms((uint32_t)b);
+                } else if (strncmp(line_buf, "kp ", 3) == 0) {
+                    float kp = (float)atof(&line_buf[3]);
+                    platter_control_set_pi_gains(kp, -1.0f);
+                } else if (strncmp(line_buf, "ki ", 3) == 0) {
+                    float ki = (float)atof(&line_buf[3]);
+                    platter_control_set_pi_gains(-1.0f, ki);
+                } else {
+                    printf("Unknown command: '%s'. Type '?' for help.\n", line_buf);
+                }
+                buf_pos = 0;
+            }
+        } else if (buf_pos == 0 && (c == '+' || c == '-' || c == '}' || c == '{')) {
+            // Immediate single-key nudges
+            float cur_r = platter_control_get_reduction_ratio();
+            if (c == '+') cur_r += 0.10f;
+            else if (c == '-') cur_r -= 0.10f;
+            else if (c == '}') cur_r += 0.01f;
+            else if (c == '{') cur_r -= 0.01f;
+            platter_control_set_reduction_ratio(cur_r);
+        } else if (buf_pos == 0 && (c == '?' || c == 'h')) {
+            print_help();
+        } else if (c == 0x08 || c == 0x7F) { // Backspace
+            if (buf_pos > 0) buf_pos--;
+        } else if (buf_pos < sizeof(line_buf) - 1) {
+            line_buf[buf_pos++] = (char)c;
         }
-        break;
+
+        c = getchar_timeout_us(0);
     }
 }
 
-// Lowers the tonearm
-void lower_tonearm()
+int main()
 {
-    set_tonearm_lift_dc(65, false);
-    while(!down_pin_high){tight_loop_contents();}
-    set_tonearm_lift_dc(0, true);
-}
-
-// Raises the tonearm
-void raise_tonearm()
-{
-    set_tonearm_lift_dc(80, true);
-    while(!up_pin_high){tight_loop_contents();}
-    set_tonearm_lift_dc(0, true);
-}
-
-tt_states get_initial_state()
-{
-    // Possible starting states:
-    //    rest_down
-    //    rest_up
-    //    over_leadin
-    //    playing
-    //    manual_seek
-    //    end
-}
-
-// Moves the tonearm from any position safely back to the rest
-tt_states rest_tonearm(tt_states current_state)
-{
-    switch(current_state)
-    {
-        // Handle cases where tonearm is over the record
-    default:
-    case unknown:
-    case over_leadin:
-    case playing:
-    case manual_seek:
-    case end:
-        // Raise tonearm if down
-        raise_tonearm();
-        // Transport tonearm to rest position
-        while(!pos_rest_pin_high)
-        {
-            set_tonearm_transport_dc(80, false);
-            tight_loop_contents();
-        }
-        // Stop tonearm transport
-        set_tonearm_transport_dc(0, true);
-    case rest_up:
-        // Lower tonearm onto rest
-        lower_tonearm();
-    }
-    return rest_down;
-}
-
-tt_states tonearm_to_leadin(tt_states current_state)
-{
-    raise_tonearm();
-
-    // If we are already in the leadin section, move towards rest until we are out of it
-    while(pos_leadin_pin_high)
-    {
-        set_tonearm_transport_dc(80, false);
-        tight_loop_contents();
-    }
-
-    // Move to the start of the leadin section
-    while(!pos_leadin_pin_high)
-    {
-        set_tonearm_transport_dc(80, true);
-        tight_loop_contents();
-    }
-    set_tonearm_transport_dc(0, true);
-    // Yeah state stuff needs to be handled in a much more reactive way
-    // but I just wanna listen to music right now.
-    return over_leadin;
-}
-
-int32_t get_tracking_error()
-{
-    adc_select_input(TRACK_IN_ADC);
-    int32_t track_in_val = (int32_t)adc_read();
-    adc_select_input(TRACK_OUT_ADC);
-    int32_t track_out_val = (int32_t)adc_read();
-
-    int32_t tracking_error = track_in_val - track_out_val;
-
-    return tracking_error;
-}
-
-int main() {
     stdio_init_all();
-    printf("Initializing GPIO\n");
+    sleep_ms(1000); // Allow USB serial to connect
 
-    init_led_gpio();
+    printf("\n=========================================\n");
+    printf("  Mitsubishi LT-5V Turntable Controller  \n");
+    printf("=========================================\n");
 
-    // Initialize GPIO interrupt callback
-    gpio_set_irq_callback(&gpio_callback);
-    irq_set_enabled(IO_IRQ_BANK0, true);
+    // Initialize hardware abstraction layer (including optical LEDs)
+    init_all_gpio();
 
-    printf("IRQ Initialized\n");
+    // Initialize interrupt-driven button handling
+    button_events_init();
 
-    // Initialize all LIT-5V gpio
-    init_tonearm_transport_gpio(&pos_rest_pin_high,
-                                &pos_stop_pin_high,
-                                &pos_leadin_pin_high);
+    // Initialize closed-loop platter speed control (default: 33 1/3 RPM)
+    platter_control_init();
 
-    printf("Tonearm Transport Initialized\n");
-    init_tonearm_lift_gpio(&down_pin_high, &up_pin_high);
-    printf("Tonearm Lift Initialized\n");
-    init_tonearm_tracking_gpio();
-    printf("Tonearm Tracking Initialized\n");
-    init_control_gpio(&ctrl_cue_pin_high,
-                      &ctrl_start_pin_high,
-                      &ctrl_stop_pin_high,
-                      &ctrl_repeat_pin_high);
-    printf("Control Initialized\n");
+    // Initialize finite state machine
+    turntable_fsm_init();
 
-    //// Initialize turntable state machine
-    // TODO: Determine initial state from tonearm switches and photodiodes
-    // Set to an unknown state, bring the tonearm to resting position
-    tt_states current_state = unknown;
+    print_help();
+    printf("System initialized. Ready for playback.\n\n");
 
-    current_state = rest_tonearm(current_state);
-    printf("Current state: %d\n", current_state);
+    uint32_t control_timer_ms = 0;
+    uint32_t telemetry_timer_ms = 0;
+    absolute_time_t next_wake = get_absolute_time();
 
-    // TODO: This is a clumsy way to react to control input.
-    // Ideally inputs should generate interrupts with immediate mechanical reaction
-    // Tonearm movements should be handled without any blocking operations
-    while(1)
-    {
-        printf("Rest: %d Leadin: %d Stop: %d\n", pos_rest_pin_high, pos_leadin_pin_high, pos_stop_pin_high);
+    while (1) {
+        // 0. High-rate 500 Hz (2 ms) encoder unwrap + closed-loop platter PI tick
+        platter_control_tick(FAST_SAMPLE_MS);
 
-        switch(current_state)
-        {
-        case rest_down:
-            if (ctrl_cue_pin_high)
-            {
-                raise_tonearm();
-                current_state = rest_up;
-            }
-            else if (ctrl_start_pin_high)
-            {
-                current_state = tonearm_to_leadin(current_state);
-                lower_tonearm();
-                current_state = playing;
-            }
-            break;
+        control_timer_ms += FAST_SAMPLE_MS;
+        if (control_timer_ms >= LOOP_PERIOD_MS) {
+            control_timer_ms = 0;
 
-        case rest_up:
-            if (ctrl_cue_pin_high || ctrl_stop_pin_high)
-            {
-                lower_tonearm();
-                current_state = rest_down;
+            // 1. Process non-blocking live serial tuning commands
+            process_serial_input();
+
+            // 2. Drain all pending button & sensor interrupt events
+            tt_event_t event;
+            while (button_events_pop(&event)) {
+                turntable_fsm_handle_event(event);
             }
 
-            if (ctrl_start_pin_high)
-            {
-                current_state = tonearm_to_leadin(current_state);
-                lower_tonearm();
-                current_state = playing;
-            }
+            // 3. Step the non-blocking state machine
+            turntable_fsm_tick(LOOP_PERIOD_MS);
 
-            break;
+            // 4. Periodic telemetry reporting (every 500 ms)
+            telemetry_timer_ms += LOOP_PERIOD_MS;
+            if (telemetry_timer_ms >= 500) {
+                telemetry_timer_ms = 0;
 
-        case manual_seek:
-            if (ctrl_cue_pin_high)
-            {
-                lower_tonearm();
-                current_state = playing;
-            }
-            if (ctrl_stop_pin_high)
-            {
-                if (!pos_leadin_pin_high)
-                {
-                    current_state = rest_tonearm(current_state);
-                }
-                else
-                {
-                    set_tonearm_transport_dc(60, false);
+                turntable_state_t st = turntable_fsm_get_state();
+                if (st == FSM_STATE_PLAYING || st == FSM_STATE_CUED_UP || platter_control_is_enabled()) {
+                    printf("[Status] %-13s | Platter: %4.1f/%4.1f RPM | Motor: %5.1f/%5.1f RPM | Ratio: %5.2f | DC: %4.1f%% | TrkErr: %ld (Zero: %ld)\n",
+                           turntable_fsm_get_state_name(st),
+                           platter_control_get_platter_target_rpm(),
+                           platter_control_get_platter_measured_rpm(),
+                           platter_control_get_motor_target_rpm(),
+                           platter_control_get_motor_measured_rpm(),
+                           platter_control_get_reduction_ratio(),
+                           platter_control_get_duty_cycle(),
+                           (long)turntable_fsm_get_centered_tracking_error(),
+                           (long)turntable_fsm_get_tracking_offset());
                 }
             }
-            else if(ctrl_start_pin_high && !pos_stop_pin_high)
-            {
-                set_tonearm_transport_dc(60, true);
-            }
-            else
-            {
-                set_tonearm_transport_dc(0, true);
-            }
-            break;
-
-        case playing:
-            if (ctrl_cue_pin_high)
-            {
-                set_tonearm_transport_dc(0, true);
-                raise_tonearm();
-                current_state = manual_seek;
-            }
-            else if (pos_stop_pin_high)
-            {
-                set_tonearm_transport_dc(0, true);
-
-                // Go back to the leadin and lower the tonearm if repeat is on
-                if (ctrl_repeat_bool)
-                {
-                    current_state = tonearm_to_leadin(current_state);
-                    lower_tonearm();
-                    current_state = playing;
-                }
-                // Rest otherwise
-                else
-                {
-                    current_state = rest_tonearm(current_state);
-                }
-            }
-            else if (ctrl_stop_pin_high)
-            {
-                current_state = rest_tonearm(current_state);
-            }
-            else
-            {
-                // Tonearm tracking update
-                int32_t tracking_error = get_tracking_error();
-                int32_t scaled_tracking_error = tracking_error / 40;
-
-                int dc = scaled_tracking_error;
-
-                if (dc > 0)
-                {
-                    set_tonearm_transport_dc((dc + 30), true);
-                }
-                else if (dc <= 0)
-                {
-                    set_tonearm_transport_dc(-1 * (dc + 30), false);
-                }
-
-                /* // TODO: Better debug logging, this kills the main loop */
-                /* printf("Tracking error %d\t Scaled %d\n", tracking_error, scaled_tracking_error); */
-                /* printf("Cue : %d\n", ctrl_cue_pin_high); */
-                /* sleep_ms(50); */
-            }
-
-            break;
         }
+
+        next_wake = delayed_by_us(next_wake, FAST_SAMPLE_MS * 1000);
+        sleep_until(next_wake);
     }
+
+    return 0;
 }

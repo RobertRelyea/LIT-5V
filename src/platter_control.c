@@ -1,0 +1,360 @@
+#include "platter_control.h"
+#include "lit5v_gpio.h"
+#include "as5600.h"
+#include "hardware/flash.h"
+#include "hardware/sync.h"
+#include <stdio.h>
+#include <string.h>
+#include <math.h>
+
+#define TARGET_PLATTER_RPM_33  33.3333f
+#define TARGET_PLATTER_RPM_45  45.0000f
+
+// Persistent flash configuration stored in the final 4 KB sector of flash
+#define FLASH_CONFIG_OFFSET    (PICO_FLASH_SIZE_BYTES - FLASH_SECTOR_SIZE)
+#define FLASH_CONFIG_MAGIC     0x4C495435u // "LIT5"
+#define FLASH_CONFIG_VERSION   1u
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    float    reduction_ratio;
+    uint32_t checksum;
+} platter_flash_config_t;
+
+static uint32_t compute_config_checksum(uint32_t magic, uint32_t version, float ratio)
+{
+    uint32_t ratio_bits = 0;
+    memcpy(&ratio_bits, &ratio, sizeof(uint32_t));
+    return magic ^ (version * 0x9E3779B9u) ^ ratio_bits ^ 0xA5A55A5Au;
+}
+
+static bool load_ratio_from_flash(float *ratio_out)
+{
+    const platter_flash_config_t *cfg =
+        (const platter_flash_config_t *)(XIP_BASE + FLASH_CONFIG_OFFSET);
+
+    if (cfg->magic != FLASH_CONFIG_MAGIC || cfg->version != FLASH_CONFIG_VERSION) {
+        return false;
+    }
+
+    uint32_t expected_csum = compute_config_checksum(cfg->magic, cfg->version, cfg->reduction_ratio);
+    if (cfg->checksum != expected_csum) {
+        return false;
+    }
+
+    if (!isfinite(cfg->reduction_ratio) || cfg->reduction_ratio < 0.1f || cfg->reduction_ratio > 500.0f) {
+        return false;
+    }
+
+    *ratio_out = cfg->reduction_ratio;
+    return true;
+}
+
+static void __no_inline_not_in_flash_func(write_page_to_flash)(uint32_t offset, const uint8_t *page_buf)
+{
+    uint32_t ints = save_and_disable_interrupts();
+    flash_range_erase(offset, FLASH_SECTOR_SIZE);
+    flash_range_program(offset, page_buf, FLASH_PAGE_SIZE);
+    restore_interrupts(ints);
+}
+
+// Feedforward duty cycle baselines
+#define FF_DUTY_33             35.0f
+#define FF_DUTY_45             48.0f
+
+// PI Controller Gains (tuned for 1372 RPM motor shaft setpoint at 41.16:1 ratio)
+#define DEFAULT_KP_MOTOR       0.015f
+#define DEFAULT_KI_MOTOR       0.012f
+#define MAX_I_TERM             25.0f
+
+// Acceleration ramp limit (% duty per second)
+#define MAX_RAMP_RATE          30.0f
+
+static tt_speed_t target_speed = TURNTABLE_SPEED_33;
+static float reduction_ratio = DEFAULT_REDUCTION_RATIO;
+static float kp_motor = DEFAULT_KP_MOTOR;
+static float ki_motor = DEFAULT_KI_MOTOR;
+static bool motor_enabled = false;
+static bool closed_loop_enabled = true;
+static float manual_duty_pct = 0.0f;
+
+static float current_duty = 0.0f;
+static float integrator = 0.0f; // Stores accumulated I-term duty (%)
+static uint64_t last_tick_us = 0;
+static bool encoder_available = false;
+
+void platter_control_init(void)
+{
+    init_turntable_gpio();
+    encoder_available = as5600_init();
+    target_speed = TURNTABLE_SPEED_33;
+
+    float saved_ratio = DEFAULT_REDUCTION_RATIO;
+    bool loaded_from_flash = load_ratio_from_flash(&saved_ratio);
+    reduction_ratio = loaded_from_flash ? saved_ratio : DEFAULT_REDUCTION_RATIO;
+
+    motor_enabled = false;
+    closed_loop_enabled = true;
+    manual_duty_pct = 0.0f;
+    current_duty = 0.0f;
+    integrator = 0.0f;
+    set_turntable_duty(0.0f);
+
+    printf("Platter control initialized:\n");
+    printf("  Default speed: 33 1/3 RPM\n");
+    printf("  Reduction ratio: %.4f:1 (%s)\n",
+           reduction_ratio,
+           loaded_from_flash ? "loaded from persistent flash" : "default");
+    printf("  Target motor RPM: %.1f RPM\n", TARGET_PLATTER_RPM_33 * reduction_ratio);
+    printf("  Encoder: %s\n", encoder_available ? "YES (AS5600 on motor)" : "FALLBACK OPEN-LOOP");
+}
+
+void platter_control_enable(bool enable)
+{
+    if (motor_enabled == enable) return;
+
+    motor_enabled = enable;
+    if (!enable) {
+        current_duty = 0.0f;
+        integrator = 0.0f;
+        set_turntable_duty(0.0f);
+        printf("Platter motor stopped\n");
+    } else {
+        printf("Platter motor starting (Platter Target: %.1f RPM, Motor Target: %.1f RPM, Ratio: %.2f)\n",
+               platter_control_get_platter_target_rpm(),
+               platter_control_get_motor_target_rpm(),
+               reduction_ratio);
+    }
+}
+
+bool platter_control_is_enabled(void)
+{
+    return motor_enabled;
+}
+
+void platter_control_set_speed(tt_speed_t speed)
+{
+    if (target_speed != speed) {
+        target_speed = speed;
+        integrator = 0.0f; // Reset integrator on speed switch
+        printf("Platter speed target set to: %s RPM (Motor: %.1f RPM)\n",
+               speed == TURNTABLE_SPEED_33 ? "33 1/3" : "45",
+               platter_control_get_motor_target_rpm());
+    }
+}
+
+void platter_control_toggle_speed(void)
+{
+    if (target_speed == TURNTABLE_SPEED_33) {
+        platter_control_set_speed(TURNTABLE_SPEED_45);
+    } else {
+        platter_control_set_speed(TURNTABLE_SPEED_33);
+    }
+}
+
+tt_speed_t platter_control_get_speed(void)
+{
+    return target_speed;
+}
+
+float platter_control_get_platter_target_rpm(void)
+{
+    return (target_speed == TURNTABLE_SPEED_33) ? TARGET_PLATTER_RPM_33 : TARGET_PLATTER_RPM_45;
+}
+
+float platter_control_get_target_rpm(void)
+{
+    return platter_control_get_platter_target_rpm();
+}
+
+float platter_control_get_motor_target_rpm(void)
+{
+    return platter_control_get_platter_target_rpm() * reduction_ratio;
+}
+
+float platter_control_get_motor_measured_rpm(void)
+{
+    return as5600_get_rpm();
+}
+
+float platter_control_get_platter_measured_rpm(void)
+{
+    if (reduction_ratio <= 0.001f) return 0.0f;
+    return as5600_get_rpm() / reduction_ratio;
+}
+
+float platter_control_get_measured_rpm(void)
+{
+    return platter_control_get_platter_measured_rpm();
+}
+
+float platter_control_get_reduction_ratio(void)
+{
+    return reduction_ratio;
+}
+
+void platter_control_set_reduction_ratio(float ratio)
+{
+    if (ratio < 0.1f) ratio = 0.1f;
+    reduction_ratio = ratio;
+    integrator = 0.0f; // Re-zero integrator for new setpoint
+    printf("Reduction ratio updated to: %.4f:1 (New Motor Target: %.1f RPM)\n",
+           reduction_ratio, platter_control_get_motor_target_rpm());
+}
+
+void platter_control_calibrate_ratio(float observed_platter_rpm)
+{
+    if (observed_platter_rpm <= 1.0f) {
+        printf("Calibration error: observed RPM must be > 1.0\n");
+        return;
+    }
+
+    float target = platter_control_get_platter_target_rpm();
+    float new_ratio = reduction_ratio * (target / observed_platter_rpm);
+    printf("[CAL] Current Ratio: %.4f | Target: %.2f RPM | Observed: %.2f RPM\n",
+           reduction_ratio, target, observed_platter_rpm);
+    platter_control_set_reduction_ratio(new_ratio);
+}
+
+bool platter_control_save_ratio(void)
+{
+    uint8_t page_buf[FLASH_PAGE_SIZE];
+    memset(page_buf, 0xFF, sizeof(page_buf));
+
+    platter_flash_config_t cfg;
+    cfg.magic = FLASH_CONFIG_MAGIC;
+    cfg.version = FLASH_CONFIG_VERSION;
+    cfg.reduction_ratio = reduction_ratio;
+    cfg.checksum = compute_config_checksum(cfg.magic, cfg.version, cfg.reduction_ratio);
+
+    memcpy(page_buf, &cfg, sizeof(cfg));
+
+    write_page_to_flash(FLASH_CONFIG_OFFSET, page_buf);
+
+    float verified_ratio = 0.0f;
+    if (load_ratio_from_flash(&verified_ratio) && fabsf(verified_ratio - reduction_ratio) < 0.0001f) {
+        printf("[FLASH] Saved reduction ratio %.4f:1 to persistent flash (Motor Target @ 33 1/3: %.1f RPM)\n",
+               verified_ratio, TARGET_PLATTER_RPM_33 * verified_ratio);
+        return true;
+    }
+
+    printf("[FLASH] ERROR: Failed to verify saved reduction ratio in flash!\n");
+    return false;
+}
+
+float platter_control_get_duty_cycle(void)
+{
+    return current_duty;
+}
+
+bool platter_control_is_at_speed(void)
+{
+    if (!motor_enabled) return false;
+    float target = platter_control_get_platter_target_rpm();
+    float measured = platter_control_get_platter_measured_rpm();
+    float tolerance = target * 0.02f; // within 2% of target speed
+
+    return fabsf(measured - target) <= tolerance;
+}
+
+void platter_control_set_closed_loop(bool closed_loop)
+{
+    closed_loop_enabled = closed_loop;
+    integrator = 0.0f;
+    printf("Platter control mode: %s\n", closed_loop_enabled ? "CLOSED-LOOP PI" : "OPEN-LOOP MANUAL");
+}
+
+bool platter_control_is_closed_loop(void)
+{
+    return closed_loop_enabled;
+}
+
+void platter_control_set_manual_duty(float duty_pct)
+{
+    if (duty_pct < 0.0f) duty_pct = 0.0f;
+    if (duty_pct > 100.0f) duty_pct = 100.0f;
+    manual_duty_pct = duty_pct;
+    closed_loop_enabled = false;
+    printf("Manual duty set to: %.1f%%\n", manual_duty_pct);
+}
+
+void platter_control_set_pi_gains(float kp, float ki)
+{
+    if (kp >= 0.0f) kp_motor = kp;
+    if (ki >= 0.0f) ki_motor = ki;
+    printf("[PI] Updated gains -> Kp: %.4f, Ki: %.4f\n", kp_motor, ki_motor);
+}
+
+float platter_control_get_kp(void)
+{
+    return kp_motor;
+}
+
+float platter_control_get_ki(void)
+{
+    return ki_motor;
+}
+
+void platter_control_tick(uint32_t dt_ms)
+{
+    uint64_t now_us = to_us_since_boot(get_absolute_time());
+    float motor_measured_rpm = as5600_update_rpm(now_us);
+
+    float dt_sec = (float)dt_ms / 1000.0f;
+    if (last_tick_us != 0 && now_us > last_tick_us) {
+        dt_sec = (float)(now_us - last_tick_us) / 1000000.0f;
+        if (dt_sec > 0.1f) dt_sec = (float)dt_ms / 1000.0f;
+    }
+    last_tick_us = now_us;
+
+    if (!motor_enabled) {
+        if (current_duty > 0.0f) {
+            current_duty = 0.0f;
+            set_turntable_duty(0.0f);
+        }
+        return;
+    }
+
+    float commanded_duty = 0.0f;
+
+    if (!closed_loop_enabled) {
+        commanded_duty = manual_duty_pct;
+    } else {
+        float motor_target_rpm = platter_control_get_motor_target_rpm();
+        float feedforward = (target_speed == TURNTABLE_SPEED_33) ? FF_DUTY_33 : FF_DUTY_45;
+
+        if (encoder_available && motor_measured_rpm > 10.0f) {
+            float motor_error = motor_target_rpm - motor_measured_rpm;
+
+            // Anti-windup: accumulate directly into I-term duty if not saturated
+            if (current_duty > 0.0f && current_duty < 100.0f) {
+                integrator += (ki_motor * motor_error * dt_sec);
+                if (integrator > MAX_I_TERM) integrator = MAX_I_TERM;
+                if (integrator < -MAX_I_TERM) integrator = -MAX_I_TERM;
+            }
+
+            float p_term = kp_motor * motor_error;
+            commanded_duty = feedforward + p_term + integrator;
+        } else {
+            // Open-loop soft spin-up to feedforward baseline
+            commanded_duty = feedforward;
+        }
+    }
+
+    // Rate limiter to prevent belt slippage during speed ramps
+    float max_delta = MAX_RAMP_RATE * dt_sec;
+    if (commanded_duty > current_duty + max_delta) {
+        current_duty += max_delta;
+    } else if (commanded_duty < current_duty - max_delta) {
+        current_duty -= max_delta;
+    } else {
+        current_duty = commanded_duty;
+    }
+
+    // Output clamping
+    if (current_duty < 0.0f) current_duty = 0.0f;
+    if (current_duty > 100.0f) current_duty = 100.0f;
+
+    set_turntable_duty(current_duty);
+}
