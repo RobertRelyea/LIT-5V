@@ -12,6 +12,8 @@ add_library(lit5v_core
     platter_control.c
     turntable_fsm.c
     ota_updater.c
+    spsc_ring.c
+    wireless_serial.c
 )
 
 target_link_libraries(lit5v_core
@@ -22,6 +24,7 @@ target_link_libraries(lit5v_core
     hardware_flash
     hardware_sync
     pico_util
+    pico_multicore
 )
 
 if (LIT5V_ENABLE_OTA)

@@ -3,6 +3,9 @@
 #include "as5600.h"
 #include "hardware/flash.h"
 #include "hardware/sync.h"
+#if !PICO_RP2040 && defined(LIT5V_ENABLE_OTA)
+#include "pico/multicore.h"
+#endif
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
@@ -58,10 +61,16 @@ static bool load_ratio_from_flash(float *ratio_out)
 
 static void __no_inline_not_in_flash_func(write_page_to_flash)(uint32_t offset, const uint8_t *page_buf)
 {
+#if !PICO_RP2040 && defined(LIT5V_ENABLE_OTA)
+    multicore_lockout_start_blocking();
+#endif
     uint32_t ints = save_and_disable_interrupts();
     flash_range_erase(offset, FLASH_SECTOR_SIZE);
     flash_range_program(offset, page_buf, FLASH_PAGE_SIZE);
     restore_interrupts(ints);
+#if !PICO_RP2040 && defined(LIT5V_ENABLE_OTA)
+    multicore_lockout_end_blocking();
+#endif
 }
 
 // Feedforward duty cycle baselines
@@ -301,7 +310,7 @@ float platter_control_get_ki(void)
     return ki_motor;
 }
 
-void platter_control_tick(uint32_t dt_ms)
+void __not_in_flash_func(platter_control_tick)(uint32_t dt_ms)
 {
     uint64_t now_us = to_us_since_boot(get_absolute_time());
     float motor_measured_rpm = as5600_update_rpm(now_us);
