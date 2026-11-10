@@ -10,6 +10,7 @@
 #include "as5600.h"
 #include "platter_control.h"
 #include "turntable_fsm.h"
+#include "ota_updater.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +34,7 @@ static void print_help(void)
     printf("  d <pct>     : Set manual open-loop duty cycle (e.g. 'd 40')\n");
     printf("  cl          : Resume closed-loop PI speed control\n");
     printf("  m           : Toggle platter motor on/off directly\n");
+    printf("  ota         : Enter Wi-Fi Over-The-Air (OTA) firmware update mode\n");
     printf("  ? or help   : Show this help menu\n");
     printf("------------------------------------\n\n");
 }
@@ -61,6 +63,8 @@ static void process_serial_input(void)
                     platter_control_enable(!platter_control_is_enabled());
                 } else if (strcmp(line_buf, "cl") == 0) {
                     platter_control_set_closed_loop(true);
+                } else if (strcmp(line_buf, "ota") == 0) {
+                    ota_run_server();
                 } else if (strncmp(line_buf, "r ", 2) == 0) {
                     float r = (float)atof(&line_buf[2]);
                     if (r > 0.1f) platter_control_set_reduction_ratio(r);
@@ -112,6 +116,9 @@ int main()
     printf("\n=========================================\n");
     printf("  Mitsubishi LT-5V Turntable Controller  \n");
     printf("=========================================\n");
+
+    // Confirm boot image to RP2350 bootrom if booted via A/B OTA update
+    ota_confirm_boot_image();
 
     // Initialize hardware abstraction layer (including optical LEDs)
     init_all_gpio();

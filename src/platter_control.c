@@ -31,8 +31,13 @@ static uint32_t compute_config_checksum(uint32_t magic, uint32_t version, float 
 
 static bool load_ratio_from_flash(float *ratio_out)
 {
+#if !PICO_RP2040 && defined(XIP_NOCACHE_NOALLOC_NOTRANSLATE_BASE)
+    const platter_flash_config_t *cfg =
+        (const platter_flash_config_t *)(XIP_NOCACHE_NOALLOC_NOTRANSLATE_BASE + FLASH_CONFIG_OFFSET);
+#else
     const platter_flash_config_t *cfg =
         (const platter_flash_config_t *)(XIP_BASE + FLASH_CONFIG_OFFSET);
+#endif
 
     if (cfg->magic != FLASH_CONFIG_MAGIC || cfg->version != FLASH_CONFIG_VERSION) {
         return false;

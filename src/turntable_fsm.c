@@ -1,6 +1,7 @@
 #include "turntable_fsm.h"
 #include "lit5v_gpio.h"
 #include "platter_control.h"
+#include "ota_updater.h"
 #include <stdio.h>
 
 #define TIMEOUT_LIFT_MS      6000  // Max allowed time for tonearm lift motor
@@ -126,6 +127,11 @@ void turntable_fsm_handle_event(tt_event_t event)
 
     // Global events applicable across states
     if (event == EVT_BTN_REPEAT_PRESS) {
+        if (current_state == FSM_STATE_REST_DOWN && is_stop_button_down()) {
+            printf("[FSM] STOP + REPEAT combo detected in REST_DOWN -> Entering OTA Mode...\n");
+            ota_run_server();
+            return;
+        }
         repeat_enabled = !repeat_enabled;
         printf("[FSM] Repeat: %s\n", repeat_enabled ? "ENABLED" : "DISABLED");
         return;

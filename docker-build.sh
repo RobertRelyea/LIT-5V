@@ -6,9 +6,10 @@
 #   ./docker-build.sh [target]
 #
 # Examples:
-#   ./docker-build.sh          # Build both Pico 1 and Pico 2
-#   ./docker-build.sh pico1    # Build only Pico 1
-#   ./docker-build.sh pico2    # Build only Pico 2
+#   ./docker-build.sh          # Build Pico 1, Pico 2, and Pico 2 W (OTA)
+#   ./docker-build.sh pico1    # Build only Pico 1 (RP2040)
+#   ./docker-build.sh pico2    # Build only Pico 2 (RP2350)
+#   ./docker-build.sh pico2_w  # Build only Pico 2 W (RP2350 + Wi-Fi A/B OTA)
 #   ./docker-build.sh clean    # Clean up build artifacts
 
 set -e
