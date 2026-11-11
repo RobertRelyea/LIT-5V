@@ -31,6 +31,7 @@ if (LIT5V_ENABLE_OTA)
     target_compile_definitions(lit5v_core PUBLIC
         LIT5V_ENABLE_OTA=1
         PICO_CRT0_IMAGE_TYPE_TBYB=1
+        PICO_FLASH_ASSUME_CORE1_SAFE=1
         WIFI_SSID="${WIFI_SSID}"
         WIFI_PASSWORD="${WIFI_PASSWORD}"
     )
@@ -46,7 +47,8 @@ endif()
 # Set up lit5v main
 add_executable(lit5v lit5v.c)
 if (LIT5V_ENABLE_OTA)
-    pico_embed_pt_in_binary(lit5v "${CMAKE_CURRENT_SOURCE_DIR}/../partition_table.json")
+    pico_set_binary_version(lit5v MAJOR 1 MINOR 6)
+    pico_set_uf2_family(lit5v "rp2350-arm-s")
 endif()
 target_link_libraries(lit5v
     pico_stdlib

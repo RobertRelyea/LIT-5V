@@ -74,9 +74,35 @@ def upload_uf2(host: str, port: int, uf2_path: str) -> int:
         print(f"[ERROR] No valid RP2350 ARM-S firmware blocks found in '{uf2_path}'.", file=sys.stderr)
         return 1
 
-    print(f"Connecting to LIT-5V OTA server at {host}:{port}...")
+    # Check if Wireless CLI (port 4243) is active; if so, trigger OTA mode automatically
     try:
-        with socket.create_connection((host, port), timeout=15.0) as sock:
+        with socket.create_connection((host, 4243), timeout=2.0) as cli_sock:
+            print(f"Detected live Wireless CLI on {host}:4243. Requesting OTA mode...")
+            cli_sock.recv(256)
+            cli_sock.sendall(b"\nota\n")
+            time.sleep(0.5)
+            resp = cli_sock.recv(256)
+            print(f"CLI Response: {resp.decode('ascii', errors='replace').strip()}")
+            time.sleep(1.5)
+    except Exception as e:
+        print(f"CLI trigger notice: {e}")
+
+    print(f"Connecting to LIT-5V OTA server at {host}:{port}...")
+    sock = None
+    start_conn = time.monotonic()
+    while time.monotonic() - start_conn < 20.0:
+        try:
+            sock = socket.create_connection((host, port), timeout=5.0)
+            break
+        except (ConnectionRefusedError, socket.timeout, OSError):
+            time.sleep(0.5)
+
+    if not sock:
+        print(f"\n[ERROR] Could not connect to OTA server at {host}:{port} within 20s.", file=sys.stderr)
+        return 1
+
+    try:
+        with sock:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             print(f"Connected! Uploading '{uf2_path}' ({len(blocks)} blocks, {len(blocks) * UF2_BLOCK_SIZE / 1024:.1f} KB)...")
 

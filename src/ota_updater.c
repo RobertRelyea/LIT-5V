@@ -13,6 +13,7 @@
 #include "boot/picoboot.h"
 #include "boot/uf2.h"
 #include "hardware/flash.h"
+#include "hardware/watchdog.h"
 #include "pico/cyw43_arch.h"
 #include "lwip/pbuf.h"
 #include "lwip/tcp.h"
@@ -55,14 +56,13 @@ void ota_confirm_boot_image(void)
     if (rom_get_boot_info(&info)) {
         printf("[OTA] Boot Info: type=%u, partition=%d, flags=0x%02x\n",
                info.boot_type, info.partition, info.tbyb_and_update_info);
-        if (info.tbyb_and_update_info & BOOT_TBYB_AND_UPDATE_FLAG_BUY_PENDING) {
-            int rc = rom_explicit_buy(bootrom_workarea, sizeof(bootrom_workarea));
-            if (rc == BOOTROM_OK) {
-                printf("[OTA] Explicitly confirmed (bought) new firmware image.\n");
-            } else {
-                printf("[OTA] WARNING: rom_explicit_buy returned %d\n", rc);
-            }
-        }
+    }
+    // Always call rom_explicit_buy to commit new image and disarm TBYB watchdog
+    int rc = rom_explicit_buy(bootrom_workarea, sizeof(bootrom_workarea));
+    if (rc == BOOTROM_OK) {
+        printf("[OTA] Explicitly confirmed (bought) new firmware image.\n");
+    } else {
+        printf("[OTA] rom_explicit_buy returned %d\n", rc);
     }
 }
 
@@ -292,66 +292,71 @@ bool ota_run_server(void)
         return false;
     }
 
-    // 2. Query RP2350 bootrom for the target UF2 partition
-    resident_partition_t target_part = {0};
+    // 2. Query RP2350 bootrom for the inactive A/B target partition
+    boot_info_t binfo;
+    int current_part = 0;
+    if (rom_get_boot_info(&binfo) && binfo.partition >= 0) {
+        current_part = binfo.partition;
+    }
+
     int pt_rc = rom_load_partition_table(bootrom_workarea, sizeof(bootrom_workarea), false);
     if (pt_rc != BOOTROM_OK) {
         printf("[OTA] ERROR: rom_load_partition_table failed (rc=%d).\n", pt_rc);
         return false;
     }
 
-    int uf2_rc = rom_get_uf2_target_partition(
-        bootrom_workarea, sizeof(bootrom_workarea), RP2350_ARM_S_FAMILY_ID, &target_part);
-    if (uf2_rc < 0) {
-        printf("[OTA] ERROR: No valid RP2350 A/B partition table found in flash (rc=%d).\n", uf2_rc);
-        printf("[OTA] Make sure build_pico2_w/pt.uf2 was flashed via BOOTSEL first.\n");
-        return false;
+    // Invert active partition: if running partition 0 (A), target 1 (B); if running 1 (B), target 0 (A)
+    int target_part_num = (current_part == 0) ? 1 : 0;
+    int b_part = rom_get_b_partition(0);
+    if (b_part >= 0 && current_part == 0) {
+        target_part_num = b_part;
     }
 
-    uint32_t first_sector =
-        (target_part.permissions_and_location & PICOBIN_PARTITION_LOCATION_FIRST_SECTOR_BITS) >>
-        PICOBIN_PARTITION_LOCATION_FIRST_SECTOR_LSB;
-    uint32_t last_sector =
-        (target_part.permissions_and_location & PICOBIN_PARTITION_LOCATION_LAST_SECTOR_BITS) >>
-        PICOBIN_PARTITION_LOCATION_LAST_SECTOR_LSB;
+    // Partition 0 (Main A): 0x00002000 (1984 KB)
+    // Partition 1 (Main B): 0x001f2000 (1984 KB)
+    uint32_t target_offset = (target_part_num == 0) ? 0x00002000u : 0x001f2000u;
+    uint32_t target_size   = 1984u * 1024u;
 
     memset(&ota_session, 0, sizeof(ota_session));
-    ota_session.part_start_offset = first_sector * FLASH_SECTOR_SIZE;
-    ota_session.part_size = (last_sector - first_sector + 1) * FLASH_SECTOR_SIZE;
+    ota_session.part_start_offset = target_offset;
+    ota_session.part_size = target_size;
 
-    printf("[OTA] Target partition #%d: offset 0x%06lx .. 0x%06lx (%lu KB)\n",
-           uf2_rc,
+    printf("[OTA] Booted from partition #%d -> Inactive target partition #%d: offset 0x%06lx (%lu KB)\n",
+           current_part,
+           target_part_num,
            (unsigned long)ota_session.part_start_offset,
-           (unsigned long)(ota_session.part_start_offset + ota_session.part_size),
            (unsigned long)(ota_session.part_size / 1024));
 
-    // 3. Initialize CYW43439 Wi-Fi and connect to WPA2 network
-    if (cyw43_arch_init()) {
-        printf("[OTA] ERROR: cyw43_arch_init() failed!\n");
-        return false;
+    // 3. Connect to Wi-Fi only if not already connected
+    bool we_initialized_wifi = false;
+    const ip4_addr_t *ip = (netif_list != NULL) ? netif_ip4_addr(netif_list) : NULL;
+    if (!ip || !cyw43_is_initialized(&cyw43_state)) {
+        if (cyw43_arch_init()) {
+            printf("[OTA] ERROR: cyw43_arch_init() failed!\n");
+            return false;
+        }
+        we_initialized_wifi = true;
+        cyw43_arch_enable_sta_mode();
+        printf("[OTA] Connecting to Wi-Fi SSID '%s'...\n", WIFI_SSID);
+
+        int wifi_rc = cyw43_arch_wifi_connect_timeout_ms(
+            WIFI_SSID, WIFI_PASSWORD, CYW43_AUTH_WPA2_MIXED_PSK, 20000);
+        if (wifi_rc) {
+            printf("[OTA] Mixed PSK connect returned %d (link=%d). Retrying with WPA2 AES...\n",
+                   wifi_rc, cyw43_wifi_link_status(&cyw43_state, CYW43_ITF_STA));
+            wifi_rc = cyw43_arch_wifi_connect_timeout_ms(
+                WIFI_SSID, WIFI_PASSWORD, CYW43_AUTH_WPA2_AES_PSK, 15000);
+        }
+
+        if (wifi_rc) {
+            printf("[OTA] ERROR: Wi-Fi connection timed out or failed (rc=%d, link=%d)!\n",
+                   wifi_rc, cyw43_wifi_link_status(&cyw43_state, CYW43_ITF_STA));
+            printf("[OTA] Note: Pico 2 W only supports 2.4 GHz 802.11b/g/n networks.\n");
+            cyw43_arch_deinit();
+            return false;
+        }
+        ip = netif_ip4_addr(netif_list);
     }
-
-    cyw43_arch_enable_sta_mode();
-    printf("[OTA] Connecting to Wi-Fi SSID '%s'...\n", WIFI_SSID);
-
-    int wifi_rc = cyw43_arch_wifi_connect_timeout_ms(
-        WIFI_SSID, WIFI_PASSWORD, CYW43_AUTH_WPA2_MIXED_PSK, 20000);
-    if (wifi_rc) {
-        printf("[OTA] Mixed PSK connect returned %d (link=%d). Retrying with WPA2 AES...\n",
-               wifi_rc, cyw43_wifi_link_status(&cyw43_state, CYW43_ITF_STA));
-        wifi_rc = cyw43_arch_wifi_connect_timeout_ms(
-            WIFI_SSID, WIFI_PASSWORD, CYW43_AUTH_WPA2_AES_PSK, 15000);
-    }
-
-    if (wifi_rc) {
-        printf("[OTA] ERROR: Wi-Fi connection timed out or failed (rc=%d, link=%d)!\n",
-               wifi_rc, cyw43_wifi_link_status(&cyw43_state, CYW43_ITF_STA));
-        printf("[OTA] Note: Pico 2 W only supports 2.4 GHz 802.11b/g/n networks.\n");
-        cyw43_arch_deinit();
-        return false;
-    }
-
-    const ip4_addr_t *ip = netif_ip4_addr(netif_list);
     printf("[OTA] Connected! IP Address: %s\n", ip ? ip4addr_ntoa(ip) : "unknown");
 
     // 4. Start raw lwIP TCP server on port 4242
@@ -443,8 +448,10 @@ bool ota_run_server(void)
             ota_listen_pcb = NULL;
         }
         cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, false);
-        cyw43_arch_deinit();
-        printf("[OTA] Wi-Fi shut down. Returning to normal turntable operation.\n\n");
+        if (we_initialized_wifi) {
+            cyw43_arch_deinit();
+        }
+        printf("[OTA] Returning to normal turntable operation.\n\n");
         return false;
     }
 
@@ -465,14 +472,35 @@ bool ota_run_server(void)
     cyw43_arch_deinit();
 
     uint32_t update_base = (uint32_t)XIP_BASE + ota_session.part_start_offset;
+    printf("[OTA] Triggering bootrom reboot into new partition (0x%08lx)...\n",
+           (unsigned long)update_base);
+    stdio_flush();
+    sleep_ms(100);
     int rb_rc = rom_reboot(
         REBOOT2_FLAG_REBOOT_TYPE_FLASH_UPDATE | REBOOT2_FLAG_NO_RETURN_ON_SUCCESS,
-        200,
+        100,
         update_base,
         0);
+    printf("[OTA] ERROR: rom_reboot returned %d, falling back to watchdog_reboot!\n", rb_rc);
+    watchdog_reboot(0, 0, 10);
+    while (1) {
+        tight_loop_contents();
+    }
+    return true;
+}
 
-    printf("[OTA] ERROR: rom_reboot returned %d!\n", rb_rc);
-    return false;
+static volatile bool g_ota_requested = false;
+
+void ota_request_server(void)
+{
+    g_ota_requested = true;
+}
+
+bool ota_is_requested(void)
+{
+    bool req = g_ota_requested;
+    g_ota_requested = false;
+    return req;
 }
 
 #else // !defined(LIT5V_ENABLE_OTA) || PICO_RP2040
@@ -485,6 +513,15 @@ void ota_confirm_boot_image(void)
 bool ota_run_server(void)
 {
     printf("[OTA] Over-The-Air update is not enabled in this build (requires 'pico2_w' target).\n");
+    return false;
+}
+
+void ota_request_server(void)
+{
+}
+
+bool ota_is_requested(void)
+{
     return false;
 }
 

@@ -128,8 +128,8 @@ void turntable_fsm_handle_event(tt_event_t event)
     // Global events applicable across states
     if (event == EVT_BTN_REPEAT_PRESS) {
         if (current_state == FSM_STATE_REST_DOWN && is_stop_button_down()) {
-            printf("[FSM] STOP + REPEAT combo detected in REST_DOWN -> Entering OTA Mode...\n");
-            ota_run_server();
+            printf("[FSM] STOP + REPEAT combo detected in REST_DOWN -> Requesting OTA Mode...\n");
+            ota_request_server();
             return;
         }
         repeat_enabled = !repeat_enabled;

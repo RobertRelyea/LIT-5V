@@ -14,14 +14,23 @@ extern "C" {
 #if defined(LIT5V_ENABLE_OTA) && !PICO_RP2040
 
 /**
- * @brief Initialize wireless serial bridge and launch Core 1.
+ * @brief Initialize wireless serial bridge on Core 0.
  *
- * Configures lockless SPSC ring buffers in shared SRAM and launches
- * Core 1 to handle CYW43 Wi-Fi and the port 4243 raw TCP server.
+ * Configures lockless SPSC ring buffers in shared SRAM, initializes
+ * CYW43 Wi-Fi on Core 0 (required by Pico SDK), connects to Wi-Fi,
+ * and starts the port 4243 raw lwIP TCP server.
  *
  * @return true on success, false if initialization failed.
  */
 bool wireless_serial_init(void);
+
+/**
+ * @brief Service Wi-Fi events and I/O bridging on Core 0.
+ *
+ * Polls cyw43_arch, drains tx_ring to USB CDC and TCP, and drains
+ * USB CDC into rx_ring for Core 1.
+ */
+void wireless_serial_poll(void);
 
 /**
  * @brief Write bytes from Core 0 to the wireless serial client (non-blocking).

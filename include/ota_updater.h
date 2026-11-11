@@ -4,6 +4,7 @@
 #include <stdbool.h>
 
 #define OTA_TCP_PORT 4242
+#define LIT5V_FIRMWARE_VERSION "1.6"
 
 /**
  * Confirm the currently running firmware image to the RP2350 bootrom
@@ -22,5 +23,15 @@ void ota_confirm_boot_image(void);
  *     Wi-Fi and returns false if aborted via the STOP button or on error.
  */
 bool ota_run_server(void);
+
+/**
+ * Request entering OTA update server mode (can be called from any core).
+ */
+void ota_request_server(void);
+
+/**
+ * Check if OTA update mode has been requested.
+ */
+bool ota_is_requested(void);
 
 #endif // OTA_UPDATER_H
