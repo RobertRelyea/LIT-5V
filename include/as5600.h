@@ -45,6 +45,12 @@ bool as5600_check_magnet(bool *detected, bool *too_weak, bool *too_strong);
 float as5600_update_rpm(uint64_t now_us);
 
 /**
+ * Set sliding-window sample count for RPM calculation (e.g., 1 full motor rev).
+ * Clamped to [4, 48] samples.
+ */
+void as5600_set_window_len(uint32_t samples);
+
+/**
  * Get the most recent filtered RPM magnitude (always >= 0).
  */
 float as5600_get_rpm(void);
@@ -53,6 +59,11 @@ float as5600_get_rpm(void);
  * Get the most recent signed filtered RPM (+ for increasing angle, - for decreasing).
  */
 float as5600_get_signed_rpm(void);
+
+/**
+ * Get cumulative unwrapped encoder counts since init (4096 counts/rev).
+ */
+int64_t as5600_get_cumulative_counts(void);
 
 /**
  * Get the most recent raw angle reading (0..4095).

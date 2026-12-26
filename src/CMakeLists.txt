@@ -47,7 +47,7 @@ endif()
 # Set up lit5v main
 add_executable(lit5v lit5v.c)
 if (LIT5V_ENABLE_OTA)
-    pico_set_binary_version(lit5v MAJOR 1 MINOR 14)
+    pico_set_binary_version(lit5v MAJOR 1 MINOR 15)
     pico_set_uf2_family(lit5v "rp2350-arm-s")
 endif()
 target_link_libraries(lit5v

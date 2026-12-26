@@ -78,18 +78,22 @@ static void __no_inline_not_in_flash_func(write_page_to_flash)(uint32_t offset, 
 #define FF_DUTY_33             35.0f
 #define FF_DUTY_45             48.0f
 
-// PI Controller Gains (tuned for 1372 RPM motor shaft setpoint at 41.16:1 ratio)
-#define DEFAULT_KP_MOTOR       0.015f
-#define DEFAULT_KI_MOTOR       0.012f
+// PI + Quartz-PLL Controller Gains (tuned for low-lag 1-rev AS5600 estimator)
+#define DEFAULT_KP_MOTOR       0.055f // % duty per RPM velocity error
+#define DEFAULT_KI_MOTOR       0.060f // % duty per (RPM * s) integral trim
+#define DEFAULT_KPHASE_MOTOR   12.0f  // % duty per revolution of crystal-locked phase lag
 #define MAX_I_TERM             25.0f
+#define MAX_PHASE_ERR_REVS     0.25   // Clamp phase error to +-90 deg motor shaft
 
-// Acceleration ramp limit (% duty per second)
-#define MAX_RAMP_RATE          30.0f
+// Acceleration ramp limits (% duty per second)
+#define MAX_RAMP_RATE_SPINUP   30.0f  // Soft belt-friendly spin-up
+#define MAX_RAMP_RATE_LOCKED   120.0f // Fast disturbance rejection once locked
 
 static tt_speed_t target_speed = TURNTABLE_SPEED_33;
 static float reduction_ratio = DEFAULT_REDUCTION_RATIO;
 static float kp_motor = DEFAULT_KP_MOTOR;
 static float ki_motor = DEFAULT_KI_MOTOR;
+static float kphase_motor = DEFAULT_KPHASE_MOTOR;
 static bool motor_enabled = false;
 static bool closed_loop_enabled = true;
 static float manual_duty_pct = 0.0f;
@@ -98,6 +102,32 @@ static float current_duty = 0.0f;
 static float integrator = 0.0f; // Stores accumulated I-term duty (%)
 static uint64_t last_tick_us = 0;
 static bool encoder_available = false;
+
+// Quartz-locked phase tracking state
+static bool phase_locked = false;
+static double phase_spin_sign = 1.0;
+static double phase_error_revs = 0.0;
+static int64_t last_phase_counts = 0;
+
+static volatile bool g_save_ratio_requested = false;
+
+static void reset_phase_lock(void)
+{
+    phase_locked = false;
+    phase_error_revs = 0.0;
+    last_phase_counts = as5600_get_cumulative_counts();
+}
+
+static void update_encoder_window(void)
+{
+    float motor_rpm = platter_control_get_motor_target_rpm();
+    if (motor_rpm > 100.0f) {
+        // Match sliding window to 1 full motor revolution @ 2 ms sample period
+        // to cancel 1x/rev magnet eccentricity at both 33 1/3 and 45 RPM
+        uint32_t samples = (uint32_t)((60.0f / motor_rpm) / 0.002f + 0.5f);
+        as5600_set_window_len(samples);
+    }
+}
 
 void platter_control_init(void)
 {
@@ -115,6 +145,8 @@ void platter_control_init(void)
     current_duty = 0.0f;
     integrator = 0.0f;
     set_turntable_duty(0.0f);
+    update_encoder_window();
+    reset_phase_lock();
 
     wireless_serial_printf("Platter control initialized:\n");
     wireless_serial_printf("  Default speed: 33 1/3 RPM\n");
@@ -133,9 +165,12 @@ void platter_control_enable(bool enable)
     if (!enable) {
         current_duty = 0.0f;
         integrator = 0.0f;
+        reset_phase_lock();
         set_turntable_duty(0.0f);
         wireless_serial_printf("Platter motor stopped\n");
     } else {
+        update_encoder_window();
+        reset_phase_lock();
         wireless_serial_printf("Platter motor starting (Platter Target: %.1f RPM, Motor Target: %.1f RPM, Ratio: %.2f)\n",
                platter_control_get_platter_target_rpm(),
                platter_control_get_motor_target_rpm(),
@@ -153,6 +188,8 @@ void platter_control_set_speed(tt_speed_t speed)
     if (target_speed != speed) {
         target_speed = speed;
         integrator = 0.0f; // Reset integrator on speed switch
+        update_encoder_window();
+        reset_phase_lock();
         wireless_serial_printf("Platter speed target set to: %s RPM (Motor: %.1f RPM)\n",
                speed == TURNTABLE_SPEED_33 ? "33 1/3" : "45",
                platter_control_get_motor_target_rpm());
@@ -214,6 +251,8 @@ void platter_control_set_reduction_ratio(float ratio)
     if (ratio < 0.1f) ratio = 0.1f;
     reduction_ratio = ratio;
     integrator = 0.0f; // Re-zero integrator for new setpoint
+    update_encoder_window();
+    reset_phase_lock();
     wireless_serial_printf("Reduction ratio updated to: %.4f:1 (New Motor Target: %.1f RPM)\n",
            reduction_ratio, platter_control_get_motor_target_rpm());
 }
@@ -249,13 +288,22 @@ bool platter_control_save_ratio(void)
 
     float verified_ratio = 0.0f;
     if (load_ratio_from_flash(&verified_ratio) && fabsf(verified_ratio - reduction_ratio) < 0.0001f) {
-        wireless_serial_printf("[FLASH] Saved reduction ratio %.4f:1 to persistent flash (Motor Target @ 33 1/3: %.1f RPM)\n",
-               verified_ratio, TARGET_PLATTER_RPM_33 * verified_ratio);
         return true;
     }
 
-    wireless_serial_printf("[FLASH] ERROR: Failed to verify saved reduction ratio in flash!\n");
     return false;
+}
+
+void platter_control_request_save_ratio(void)
+{
+    g_save_ratio_requested = true;
+}
+
+bool platter_control_consume_save_request(void)
+{
+    bool req = g_save_ratio_requested;
+    g_save_ratio_requested = false;
+    return req;
 }
 
 float platter_control_get_duty_cycle(void)
@@ -277,6 +325,7 @@ void platter_control_set_closed_loop(bool closed_loop)
 {
     closed_loop_enabled = closed_loop;
     integrator = 0.0f;
+    reset_phase_lock();
     wireless_serial_printf("Platter control mode: %s\n", closed_loop_enabled ? "CLOSED-LOOP PI" : "OPEN-LOOP MANUAL");
 }
 
@@ -298,7 +347,16 @@ void platter_control_set_pi_gains(float kp, float ki)
 {
     if (kp >= 0.0f) kp_motor = kp;
     if (ki >= 0.0f) ki_motor = ki;
-    wireless_serial_printf("[PI] Updated gains -> Kp: %.4f, Ki: %.4f\n", kp_motor, ki_motor);
+    wireless_serial_printf("[PI] Updated gains -> Kp: %.4f, Ki: %.4f, Kphase: %.2f\n",
+                           kp_motor, ki_motor, kphase_motor);
+}
+
+void platter_control_set_phase_gain(float kphase)
+{
+    if (kphase >= 0.0f) kphase_motor = kphase;
+    reset_phase_lock();
+    wireless_serial_printf("[PLL] Updated phase gain -> Kphase: %.2f (Kp: %.4f, Ki: %.4f)\n",
+                           kphase_motor, kp_motor, ki_motor);
 }
 
 float platter_control_get_kp(void)
@@ -309,6 +367,16 @@ float platter_control_get_kp(void)
 float platter_control_get_ki(void)
 {
     return ki_motor;
+}
+
+float platter_control_get_phase_gain(void)
+{
+    return kphase_motor;
+}
+
+float platter_control_get_phase_error_deg(void)
+{
+    return (float)(phase_error_revs * 360.0);
 }
 
 void __not_in_flash_func(platter_control_tick)(uint32_t dt_ms)
@@ -341,6 +409,30 @@ void __not_in_flash_func(platter_control_tick)(uint32_t dt_ms)
 
         if (encoder_available && motor_measured_rpm > 10.0f) {
             float motor_error = motor_target_rpm - motor_measured_rpm;
+            int64_t cur_counts = as5600_get_cumulative_counts();
+
+            // Engage Quartz-PLL phase lock once motor has spun up close to target speed
+            if (!phase_locked && motor_measured_rpm > 200.0f && fabsf(motor_error) < 60.0f) {
+                phase_locked = true;
+                phase_spin_sign = (as5600_get_signed_rpm() >= 0.0f) ? 1.0 : -1.0;
+                phase_error_revs = 0.0;
+                last_phase_counts = cur_counts;
+            }
+
+            float phase_term = 0.0f;
+            if (phase_locked) {
+                double expected_revs = ((double)motor_target_rpm / 60.0) * (double)dt_sec;
+                double actual_revs = phase_spin_sign * ((double)(cur_counts - last_phase_counts) / (double)AS5600_CPR);
+                last_phase_counts = cur_counts;
+
+                phase_error_revs += (expected_revs - actual_revs);
+                if (phase_error_revs > MAX_PHASE_ERR_REVS) phase_error_revs = MAX_PHASE_ERR_REVS;
+                if (phase_error_revs < -MAX_PHASE_ERR_REVS) phase_error_revs = -MAX_PHASE_ERR_REVS;
+
+                phase_term = kphase_motor * (float)phase_error_revs;
+            } else {
+                last_phase_counts = cur_counts;
+            }
 
             // Anti-windup: accumulate directly into I-term duty if not saturated
             if (current_duty > 0.0f && current_duty < 100.0f) {
@@ -350,15 +442,17 @@ void __not_in_flash_func(platter_control_tick)(uint32_t dt_ms)
             }
 
             float p_term = kp_motor * motor_error;
-            commanded_duty = feedforward + p_term + integrator;
+            commanded_duty = feedforward + p_term + integrator + phase_term;
         } else {
             // Open-loop soft spin-up to feedforward baseline
+            reset_phase_lock();
             commanded_duty = feedforward;
         }
     }
 
-    // Rate limiter to prevent belt slippage during speed ramps
-    float max_delta = MAX_RAMP_RATE * dt_sec;
+    // Rate limiter: gentle during spin-up, responsive once quartz-locked
+    float ramp_rate = phase_locked ? MAX_RAMP_RATE_LOCKED : MAX_RAMP_RATE_SPINUP;
+    float max_delta = ramp_rate * dt_sec;
     if (commanded_duty > current_duty + max_delta) {
         current_duty += max_delta;
     } else if (commanded_duty < current_duty - max_delta) {

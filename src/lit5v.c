@@ -58,8 +58,9 @@ static void print_help(void)
     console_printf("  cal <rpm>   : Calibrate ratio using observed platter RPM (e.g. 'cal 31.8')\n");
     console_printf("  save        : Save current reduction ratio to persistent flash\n");
     console_printf("  b <ms>      : Set lead-in inward bias time in ms (default: 200)\n");
-    console_printf("  kp <val>    : Set platter PI proportional gain (default: 0.015)\n");
-    console_printf("  ki <val>    : Set platter PI integral gain (default: 0.012)\n");
+    console_printf("  kp <val>    : Set platter PI proportional gain (default: 0.055)\n");
+    console_printf("  ki <val>    : Set platter PI integral gain (default: 0.060)\n");
+    console_printf("  kph <val>   : Set platter Quartz-PLL phase gain (default: 12.0)\n");
     console_printf("  z           : Manually re-zero tonearm tracking sensor offset\n");
     console_printf("  s           : Toggle target speed (33 1/3 vs 45 RPM)\n");
     console_printf("  d <pct>     : Set manual open-loop duty cycle (e.g. 'd 40')\n");
@@ -86,8 +87,11 @@ static void handle_serial_char(int c)
             if (strcmp(line_buf, "help") == 0 || strcmp(line_buf, "?") == 0) {
                 print_help();
             } else if (strcmp(line_buf, "save") == 0) {
+#if defined(LIT5V_ENABLE_OTA) && !PICO_RP2040
+                platter_control_request_save_ratio();
+#else
                 platter_control_save_ratio();
-                console_printf("[Flash] Configuration saved to persistent flash.\n");
+#endif
             } else if (strcmp(line_buf, "z") == 0) {
                 turntable_fsm_zero_tracking();
                 console_printf("[FSM] Tonearm tracking zero recalibrated.\n");
@@ -179,6 +183,9 @@ static void handle_serial_char(int c)
             } else if (strncmp(line_buf, "ki ", 3) == 0) {
                 float ki = (float)atof(&line_buf[3]);
                 platter_control_set_pi_gains(-1.0f, ki);
+            } else if (strncmp(line_buf, "kph ", 4) == 0) {
+                float kph = (float)atof(&line_buf[4]);
+                platter_control_set_phase_gain(kph);
             } else {
                 console_printf("Unknown command: '%s'. Type '?' for help.\n", line_buf);
             }
@@ -207,6 +214,7 @@ static void handle_serial_char(int c)
 
 static volatile bool core1_stop_requested = false;
 static volatile bool core1_stopped = false;
+static volatile int  core0_save_result = 0; // 0=idle, 1=ok, -1=err
 
 /**
  * Core 1: Dedicated Real-Time Turntable Engine
@@ -264,6 +272,18 @@ static void core1_turntable_main(void)
                 c = wireless_serial_getchar();
             }
 
+            if (core0_save_result != 0) {
+                int res = core0_save_result;
+                core0_save_result = 0;
+                if (res > 0) {
+                    console_printf("[FLASH] Saved reduction ratio %.4f:1 to persistent flash (Motor Target @ 33 1/3: %.1f RPM)\n",
+                                   platter_control_get_reduction_ratio(),
+                                   33.3333f * platter_control_get_reduction_ratio());
+                } else {
+                    console_printf("[FLASH] ERROR: Failed to verify saved reduction ratio in flash!\n");
+                }
+            }
+
             // 2. Drain all pending button & sensor interrupt events
             tt_event_t event;
             while (button_events_pop(&event)) {
@@ -284,7 +304,7 @@ static void core1_turntable_main(void)
                     uint16_t trk_out = get_tracking_out_adc();
                     int32_t trk_zero = turntable_fsm_get_tracking_offset();
                     int32_t trk_err = ((int32_t)trk_in - (int32_t)trk_out) - trk_zero;
-                    console_printf("[Status] %-13s | Platter: %4.1f/%4.1f RPM | Motor: %5.1f/%5.1f RPM | Ratio: %5.2f | DC: %4.1f%% | TrkErr: %ld (In:%u Out:%u Zero:%ld)\n",
+                    console_printf("[Status] %-13s | Platter: %4.1f/%4.1f RPM | Motor: %5.1f/%5.1f RPM | Ratio: %5.2f | DC: %4.1f%% | Ph:%+5.1fd | TrkErr: %ld (In:%u Out:%u Zero:%ld)\n",
                                    turntable_fsm_get_state_name(st),
                                    platter_control_get_platter_target_rpm(),
                                    platter_control_get_platter_measured_rpm(),
@@ -292,6 +312,7 @@ static void core1_turntable_main(void)
                                    platter_control_get_motor_measured_rpm(),
                                    platter_control_get_reduction_ratio(),
                                    platter_control_get_duty_cycle(),
+                                   platter_control_get_phase_error_deg(),
                                    (long)trk_err,
                                    (unsigned)trk_in,
                                    (unsigned)trk_out,
@@ -333,6 +354,11 @@ int main()
     // 3. Core 0 Main Loop: Wi-Fi management, lwIP network polling, USB CDC & wireless serial bridging
     while (1) {
         wireless_serial_poll();
+
+        if (platter_control_consume_save_request()) {
+            bool ok = platter_control_save_ratio();
+            core0_save_result = ok ? 1 : -1;
+        }
 
         if (ota_is_requested()) {
             printf("[OTA] Entering OTA Update Mode. Stopping Core 1 and motors...\n");
@@ -406,7 +432,7 @@ int main()
                     uint16_t trk_out = get_tracking_out_adc();
                     int32_t trk_zero = turntable_fsm_get_tracking_offset();
                     int32_t trk_err = ((int32_t)trk_in - (int32_t)trk_out) - trk_zero;
-                    console_printf("[Status] %-13s | Platter: %4.1f/%4.1f RPM | Motor: %5.1f/%5.1f RPM | Ratio: %5.2f | DC: %4.1f%% | TrkErr: %ld (In:%u Out:%u Zero:%ld)\n",
+                    console_printf("[Status] %-13s | Platter: %4.1f/%4.1f RPM | Motor: %5.1f/%5.1f RPM | Ratio: %5.2f | DC: %4.1f%% | Ph:%+5.1fd | TrkErr: %ld (In:%u Out:%u Zero:%ld)\n",
                                    turntable_fsm_get_state_name(st),
                                    platter_control_get_platter_target_rpm(),
                                    platter_control_get_platter_measured_rpm(),
@@ -414,6 +440,7 @@ int main()
                                    platter_control_get_motor_measured_rpm(),
                                    platter_control_get_reduction_ratio(),
                                    platter_control_get_duty_cycle(),
+                                   platter_control_get_phase_error_deg(),
                                    (long)trk_err,
                                    (unsigned)trk_in,
                                    (unsigned)trk_out,

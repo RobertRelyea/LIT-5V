@@ -4,7 +4,7 @@
 #include "pico/stdlib.h"
 #include <stdbool.h>
 
-#define DEFAULT_REDUCTION_RATIO 41.16f // 1372.0 Motor RPM / 33.3333 Platter RPM
+#define DEFAULT_REDUCTION_RATIO 41.56f // Calibrated Motor RPM / Platter RPM ratio
 
 typedef enum {
     TURNTABLE_SPEED_33 = 0, // 33 1/3 RPM (33.333 RPM)
@@ -81,9 +81,16 @@ void platter_control_calibrate_ratio(float observed_platter_rpm);
 
 /**
  * Persist current reduction ratio to the final sector of onboard flash memory.
+ * Must be called from Core 0 on dual-core Pico 2 W builds.
  * Returns true if saved and verified successfully.
  */
 bool platter_control_save_ratio(void);
+
+/**
+ * Request Core 0 to persist the current reduction ratio to flash (safe from Core 1).
+ */
+void platter_control_request_save_ratio(void);
+bool platter_control_consume_save_request(void);
 
 /**
  * Get current commanded PWM duty cycle percentage (0.0 to 100.0).
@@ -107,11 +114,14 @@ bool platter_control_is_closed_loop(void);
 void platter_control_set_manual_duty(float duty_pct);
 
 /**
- * Set or get closed-loop PI controller gains (Kp, Ki).
+ * Set or get closed-loop PI + Quartz-PLL phase gains (Kp, Ki, Kphase).
  */
 void platter_control_set_pi_gains(float kp, float ki);
+void platter_control_set_phase_gain(float kphase);
 float platter_control_get_kp(void);
 float platter_control_get_ki(void);
+float platter_control_get_phase_gain(void);
+float platter_control_get_phase_error_deg(void);
 
 /**
  * Periodic control loop tick (called at 100 Hz / 10 ms).

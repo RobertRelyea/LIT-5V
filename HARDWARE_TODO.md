@@ -34,6 +34,9 @@ Observed during testing on our RP2350 **A2** silicon:
   - When powering the Pico from the motor controller's regulated 5 V rail, feed it into **VSYS (Pin 39)** through a **Schottky diode** (e.g., 1N5819, anode to motor controller 5 V, cathode to VSYS) per the Raspberry Pi Pico datasheet—never directly to VBUS (Pin 40) or without a diode when USB may also be plugged in. Without isolation, dual 5 V rails fight/backfeed and created a ground/reference offset that railed `TRACK_IN` to `4095`.
 - [ ] **Optical tracking sensor ambient light shielding & load resistor balance (`TRACK_IN` GPIO 27, `TRACK_OUT` GPIO 28)**
   - Under room lights, `TRACK_IN` saturated near the 4095 (3.3 V) ADC ceiling while `TRACK_OUT` stayed low, leaving < 80 counts of positive headroom (trapped inside the ±79 deadband so inward tracking couldn't engage). Verify carriage light shroud/cover and/or adjust photodiode load resistors so both channels stay centered (~1000–2500 ADC) under ambient room lighting.
+- [ ] **Platter speed wow & supply-sag hardware checks**
+  - Add a **1000 µF – 2200 µF** (≥ 25 V) bulk electrolytic capacitor across the motor controller's 12 V supply input so tonearm transport motor pulses during playback don't sag the platter motor rail.
+  - Inspect drive belt (uniform thickness, no glaze/creases, clean pulley), disassemble platter & spindle bearing assembly to clean out old hardened grease, and re-lubricate with light machine/sewing oil to minimize the ~1.8 s (1x platter rev) periodic load bump.
 
 ---
 

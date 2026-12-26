@@ -6,18 +6,27 @@
 #include <math.h>
 
 #define I2C_TIMEOUT_US  5000  // 5 ms timeout prevents blocking if sensor is disconnected
-#define RPM_FILTER_TAU  0.10f // 100 ms low-pass filter time constant
-#define RPM_WINDOW_LEN  44    // 44 samples @ 2 ms = 88 ms (~2 full motor revs at 1372 RPM)
+#define RPM_FILTER_TAU  0.025f // 25 ms low-pass filter time constant (low phase lag for tight PI/PLL)
+#define RPM_WINDOW_MAX  48     // Max sliding window capacity (up to 96 ms @ 2 ms)
+#define RPM_WINDOW_DEF  22     // Default ~44 ms (~1 full motor rev at 1385 RPM)
 
 static uint16_t last_raw_angle = 0;
 static uint64_t last_sample_time_us = 0;
 static int64_t  cumulative_counts = 0;
-static int64_t  hist_counts[RPM_WINDOW_LEN] = {0};
-static uint64_t hist_time_us[RPM_WINDOW_LEN] = {0};
+static int64_t  hist_counts[RPM_WINDOW_MAX] = {0};
+static uint64_t hist_time_us[RPM_WINDOW_MAX] = {0};
 static uint32_t hist_head = 0;
 static uint32_t hist_count = 0;
+static uint32_t rpm_window_len = RPM_WINDOW_DEF;
 static float filtered_signed_rpm = 0.0f;
 static bool initialized = false;
+
+void as5600_set_window_len(uint32_t samples)
+{
+    if (samples < 4) samples = 4;
+    if (samples > RPM_WINDOW_MAX) samples = RPM_WINDOW_MAX;
+    rpm_window_len = samples;
+}
 
 bool as5600_init(void)
 {
@@ -116,22 +125,24 @@ float as5600_update_rpm(uint64_t now_us)
 
     cumulative_counts += delta_counts;
 
-    // Push sample into sliding ring buffer (~2 motor revolutions at 1372 RPM)
-    uint32_t oldest_idx = (hist_count < RPM_WINDOW_LEN) ? 0 : hist_head;
-    int64_t  oldest_counts = hist_counts[oldest_idx];
-    uint64_t oldest_time_us = hist_time_us[oldest_idx];
-
+    // Push sample into sliding ring buffer and read back exactly rpm_window_len samples ago
     hist_counts[hist_head] = cumulative_counts;
     hist_time_us[hist_head] = now_us;
-    hist_head = (hist_head + 1) % RPM_WINDOW_LEN;
-    if (hist_count < RPM_WINDOW_LEN) {
+    uint32_t cur_idx = hist_head;
+    hist_head = (hist_head + 1) % RPM_WINDOW_MAX;
+    if (hist_count < RPM_WINDOW_MAX) {
         hist_count++;
     }
+
+    uint32_t span = (hist_count - 1 < rpm_window_len) ? (hist_count - 1) : rpm_window_len;
+    uint32_t oldest_idx = (cur_idx + RPM_WINDOW_MAX - span) % RPM_WINDOW_MAX;
+    int64_t  oldest_counts = hist_counts[oldest_idx];
+    uint64_t oldest_time_us = hist_time_us[oldest_idx];
 
     float dt_sec = (float)dt_us / 1000000.0f;
     float window_rpm = 0.0f;
 
-    if (hist_count >= 2 && now_us > oldest_time_us) {
+    if (span >= 1 && now_us > oldest_time_us) {
         float win_dt_sec = (float)(now_us - oldest_time_us) / 1000000.0f;
         float win_revs = (float)(cumulative_counts - oldest_counts) / AS5600_CPR;
         window_rpm = (win_revs / win_dt_sec) * 60.0f;
@@ -161,6 +172,11 @@ float as5600_get_rpm(void)
 float as5600_get_signed_rpm(void)
 {
     return filtered_signed_rpm;
+}
+
+int64_t as5600_get_cumulative_counts(void)
+{
+    return cumulative_counts;
 }
 
 uint16_t as5600_get_last_angle(void)
