@@ -1,6 +1,7 @@
 #include "platter_control.h"
 #include "lit5v_gpio.h"
 #include "as5600.h"
+#include "wireless_serial.h"
 #include "hardware/flash.h"
 #include "hardware/sync.h"
 #if !PICO_RP2040 && defined(LIT5V_ENABLE_OTA)
@@ -115,13 +116,13 @@ void platter_control_init(void)
     integrator = 0.0f;
     set_turntable_duty(0.0f);
 
-    printf("Platter control initialized:\n");
-    printf("  Default speed: 33 1/3 RPM\n");
-    printf("  Reduction ratio: %.4f:1 (%s)\n",
+    wireless_serial_printf("Platter control initialized:\n");
+    wireless_serial_printf("  Default speed: 33 1/3 RPM\n");
+    wireless_serial_printf("  Reduction ratio: %.4f:1 (%s)\n",
            reduction_ratio,
            loaded_from_flash ? "loaded from persistent flash" : "default");
-    printf("  Target motor RPM: %.1f RPM\n", TARGET_PLATTER_RPM_33 * reduction_ratio);
-    printf("  Encoder: %s\n", encoder_available ? "YES (AS5600 on motor)" : "FALLBACK OPEN-LOOP");
+    wireless_serial_printf("  Target motor RPM: %.1f RPM\n", TARGET_PLATTER_RPM_33 * reduction_ratio);
+    wireless_serial_printf("  Encoder: %s\n", encoder_available ? "YES (AS5600 on motor)" : "FALLBACK OPEN-LOOP");
 }
 
 void platter_control_enable(bool enable)
@@ -133,9 +134,9 @@ void platter_control_enable(bool enable)
         current_duty = 0.0f;
         integrator = 0.0f;
         set_turntable_duty(0.0f);
-        printf("Platter motor stopped\n");
+        wireless_serial_printf("Platter motor stopped\n");
     } else {
-        printf("Platter motor starting (Platter Target: %.1f RPM, Motor Target: %.1f RPM, Ratio: %.2f)\n",
+        wireless_serial_printf("Platter motor starting (Platter Target: %.1f RPM, Motor Target: %.1f RPM, Ratio: %.2f)\n",
                platter_control_get_platter_target_rpm(),
                platter_control_get_motor_target_rpm(),
                reduction_ratio);
@@ -152,7 +153,7 @@ void platter_control_set_speed(tt_speed_t speed)
     if (target_speed != speed) {
         target_speed = speed;
         integrator = 0.0f; // Reset integrator on speed switch
-        printf("Platter speed target set to: %s RPM (Motor: %.1f RPM)\n",
+        wireless_serial_printf("Platter speed target set to: %s RPM (Motor: %.1f RPM)\n",
                speed == TURNTABLE_SPEED_33 ? "33 1/3" : "45",
                platter_control_get_motor_target_rpm());
     }
@@ -213,20 +214,20 @@ void platter_control_set_reduction_ratio(float ratio)
     if (ratio < 0.1f) ratio = 0.1f;
     reduction_ratio = ratio;
     integrator = 0.0f; // Re-zero integrator for new setpoint
-    printf("Reduction ratio updated to: %.4f:1 (New Motor Target: %.1f RPM)\n",
+    wireless_serial_printf("Reduction ratio updated to: %.4f:1 (New Motor Target: %.1f RPM)\n",
            reduction_ratio, platter_control_get_motor_target_rpm());
 }
 
 void platter_control_calibrate_ratio(float observed_platter_rpm)
 {
     if (observed_platter_rpm <= 1.0f) {
-        printf("Calibration error: observed RPM must be > 1.0\n");
+        wireless_serial_printf("Calibration error: observed RPM must be > 1.0\n");
         return;
     }
 
     float target = platter_control_get_platter_target_rpm();
     float new_ratio = reduction_ratio * (target / observed_platter_rpm);
-    printf("[CAL] Current Ratio: %.4f | Target: %.2f RPM | Observed: %.2f RPM\n",
+    wireless_serial_printf("[CAL] Current Ratio: %.4f | Target: %.2f RPM | Observed: %.2f RPM\n",
            reduction_ratio, target, observed_platter_rpm);
     platter_control_set_reduction_ratio(new_ratio);
 }
@@ -248,12 +249,12 @@ bool platter_control_save_ratio(void)
 
     float verified_ratio = 0.0f;
     if (load_ratio_from_flash(&verified_ratio) && fabsf(verified_ratio - reduction_ratio) < 0.0001f) {
-        printf("[FLASH] Saved reduction ratio %.4f:1 to persistent flash (Motor Target @ 33 1/3: %.1f RPM)\n",
+        wireless_serial_printf("[FLASH] Saved reduction ratio %.4f:1 to persistent flash (Motor Target @ 33 1/3: %.1f RPM)\n",
                verified_ratio, TARGET_PLATTER_RPM_33 * verified_ratio);
         return true;
     }
 
-    printf("[FLASH] ERROR: Failed to verify saved reduction ratio in flash!\n");
+    wireless_serial_printf("[FLASH] ERROR: Failed to verify saved reduction ratio in flash!\n");
     return false;
 }
 
@@ -276,7 +277,7 @@ void platter_control_set_closed_loop(bool closed_loop)
 {
     closed_loop_enabled = closed_loop;
     integrator = 0.0f;
-    printf("Platter control mode: %s\n", closed_loop_enabled ? "CLOSED-LOOP PI" : "OPEN-LOOP MANUAL");
+    wireless_serial_printf("Platter control mode: %s\n", closed_loop_enabled ? "CLOSED-LOOP PI" : "OPEN-LOOP MANUAL");
 }
 
 bool platter_control_is_closed_loop(void)
@@ -290,14 +291,14 @@ void platter_control_set_manual_duty(float duty_pct)
     if (duty_pct > 100.0f) duty_pct = 100.0f;
     manual_duty_pct = duty_pct;
     closed_loop_enabled = false;
-    printf("Manual duty set to: %.1f%%\n", manual_duty_pct);
+    wireless_serial_printf("Manual duty set to: %.1f%%\n", manual_duty_pct);
 }
 
 void platter_control_set_pi_gains(float kp, float ki)
 {
     if (kp >= 0.0f) kp_motor = kp;
     if (ki >= 0.0f) ki_motor = ki;
-    printf("[PI] Updated gains -> Kp: %.4f, Ki: %.4f\n", kp_motor, ki_motor);
+    wireless_serial_printf("[PI] Updated gains -> Kp: %.4f, Ki: %.4f\n", kp_motor, ki_motor);
 }
 
 float platter_control_get_kp(void)

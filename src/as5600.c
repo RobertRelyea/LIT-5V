@@ -1,5 +1,6 @@
 #include "as5600.h"
 #include "lit5v_gpio.h"
+#include "wireless_serial.h"
 #include "hardware/i2c.h"
 #include <stdio.h>
 #include <math.h>
@@ -45,11 +46,11 @@ bool as5600_init(void)
         hist_head = 0;
         hist_count = 0;
         filtered_signed_rpm = 0.0f;
-        printf("AS5600 detected! Status: 0x%02X\n", status);
+        wireless_serial_printf("AS5600 detected! Status: 0x%02X\n", status);
         return true;
     }
 
-    printf("AS5600 not responding (check wiring/power). Operating in open-loop fallback.\n");
+    wireless_serial_printf("AS5600 not responding (check wiring/power). Operating in open-loop fallback.\n");
     initialized = false;
     return false;
 }

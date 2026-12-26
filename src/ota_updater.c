@@ -39,9 +39,9 @@ typedef struct {
     uint32_t part_size;
     uint32_t blocks_written;
     uint32_t total_blocks;
-    bool     client_connected;
-    bool     transfer_complete;
-    bool     transfer_error;
+    volatile bool client_connected;
+    volatile bool transfer_complete;
+    volatile bool transfer_error;
     uint8_t  rx_buf[512];
     size_t   rx_len;
 } ota_session_t;
@@ -363,7 +363,7 @@ bool ota_run_server(void)
     struct tcp_pcb *pcb = tcp_new_ip_type(IPADDR_TYPE_ANY);
     if (!pcb) {
         printf("[OTA] ERROR: tcp_new_ip_type() failed!\n");
-        cyw43_arch_deinit();
+        if (we_initialized_wifi) cyw43_arch_deinit();
         return false;
     }
 
@@ -371,7 +371,7 @@ bool ota_run_server(void)
     if (bind_err != ERR_OK) {
         printf("[OTA] ERROR: tcp_bind(%d) failed (err=%d)!\n", OTA_TCP_PORT, (int)bind_err);
         tcp_close(pcb);
-        cyw43_arch_deinit();
+        if (we_initialized_wifi) cyw43_arch_deinit();
         return false;
     }
 
@@ -379,7 +379,7 @@ bool ota_run_server(void)
     if (!ota_listen_pcb) {
         printf("[OTA] ERROR: tcp_listen() failed!\n");
         tcp_close(pcb);
-        cyw43_arch_deinit();
+        if (we_initialized_wifi) cyw43_arch_deinit();
         return false;
     }
     tcp_accept(ota_listen_pcb, ota_tcp_accept);
@@ -392,6 +392,7 @@ bool ota_run_server(void)
     // Wait until STOP button is released if user held it to enter OTA mode
     while (is_stop_button_down()) {
         cyw43_arch_poll();
+        button_events_poll(10);
         sleep_ms(10);
     }
 
@@ -401,6 +402,7 @@ bool ota_run_server(void)
 
     while (!ota_session.transfer_complete) {
         cyw43_arch_poll();
+        button_events_poll(5);
 
         // Blink onboard Wi-Fi LED to indicate OTA server is active
         led_timer_ms += 5;

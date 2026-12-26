@@ -2,139 +2,109 @@
 #include "lit5v_gpio.h"
 #include "pico/util/queue.h"
 
-#define DEBOUNCE_TIME_US 30000 // 30 ms debounce threshold
+// Symmetric saturating integrator debouncer sampled at 500 Hz (2 ms):
+// 15 counts * 2 ms = 30 ms to press (0 -> 15) and 30 ms to release (15 -> 0).
+//
+// RP2350-E9 Erratum Workaround:
+// On RP2350 A2 silicon, keeping pad input enabled (IE=1) with only the weak
+// internal pull-down causes ~120 uA pad leakage that latches a released
+// button pin permanently HIGH (~2.1V) after its first press.
+// Keeping IE=0 between polls eliminates the leakage so the internal pull-down
+// discharges released buttons cleanly to 0V; we briefly enable IE=1 only for
+// ~2 us while sampling each pin.
+#define BTN_INTEGRATOR_MAX 15
+
+typedef enum {
+    BTN_IDX_SPEED = 0,
+    BTN_IDX_REPEAT,
+    BTN_IDX_START,
+    BTN_IDX_CUE,
+    BTN_IDX_STOP,
+    BTN_COUNT
+} btn_idx_t;
+
+typedef struct {
+    uint       pin;
+    tt_event_t press_evt;
+    tt_event_t release_evt;
+    bool       stable_state;
+    bool       last_raw;
+    uint8_t    integrator;
+} debounced_btn_t;
 
 static queue_t event_queue;
-static uint64_t last_edge_time_us[32] = {0};
 
-static void gpio_irq_handler(uint gpio, uint32_t events)
+static debounced_btn_t buttons[BTN_COUNT] = {
+    [BTN_IDX_SPEED]  = { CTRL_SPEED_PIN,  EVT_SPEED_TOGGLE,     EVT_NONE,              false, false, 0 },
+    [BTN_IDX_REPEAT] = { CTRL_REPEAT_PIN, EVT_BTN_REPEAT_PRESS, EVT_NONE,              false, false, 0 },
+    [BTN_IDX_START]  = { CTRL_START_PIN,  EVT_BTN_START_PRESS,  EVT_BTN_START_RELEASE, false, false, 0 },
+    [BTN_IDX_CUE]    = { CTRL_CUE_PIN,    EVT_BTN_CUE_PRESS,    EVT_NONE,              false, false, 0 },
+    [BTN_IDX_STOP]   = { CTRL_STOP_PIN,   EVT_BTN_STOP_PRESS,   EVT_BTN_STOP_RELEASE,  false, false, 0 },
+};
+
+static inline bool sample_pin_e9_safe(uint pin)
 {
-    uint64_t now = to_us_since_boot(get_absolute_time());
-
-    // Debounce check for each pin
-    if ((now - last_edge_time_us[gpio]) < DEBOUNCE_TIME_US) {
-        return;
-    }
-    last_edge_time_us[gpio] = now;
-
-    tt_event_t evt = EVT_NONE;
-
-    switch (gpio) {
-    case CTRL_SPEED_PIN:
-        if (events & GPIO_IRQ_EDGE_RISE) {
-            evt = EVT_SPEED_TOGGLE;
-        }
-        break;
-
-    case CTRL_CUE_PIN:
-        if (events & GPIO_IRQ_EDGE_RISE) {
-            evt = EVT_BTN_CUE_PRESS;
-        }
-        break;
-
-    case CTRL_START_PIN:
-        if (events & GPIO_IRQ_EDGE_RISE) {
-            evt = EVT_BTN_START_PRESS;
-        } else if (events & GPIO_IRQ_EDGE_FALL) {
-            evt = EVT_BTN_START_RELEASE;
-        }
-        break;
-
-    case CTRL_STOP_PIN:
-        if (events & GPIO_IRQ_EDGE_RISE) {
-            evt = EVT_BTN_STOP_PRESS;
-        } else if (events & GPIO_IRQ_EDGE_FALL) {
-            evt = EVT_BTN_STOP_RELEASE;
-        }
-        break;
-
-    case CTRL_REPEAT_PIN:
-        if (events & GPIO_IRQ_EDGE_RISE) {
-            evt = EVT_BTN_REPEAT_PRESS;
-        }
-        break;
-
-    case POS_REST_PIN:
-        // Protoboard: Active LOW on GPIO 16 (falling edge = switch pressed)
-        if (events & GPIO_IRQ_EDGE_FALL) {
-            evt = EVT_SENSOR_REST_ASSERTED;
-        }
-        break;
-
-    case POS_LEADIN_PIN:
-        // Protoboard: Active HIGH on GPIO 4 (rising edge = light detected)
-        if (events & GPIO_IRQ_EDGE_RISE) {
-            evt = EVT_SENSOR_LEADIN_ASSERTED;
-        }
-        break;
-
-    case POS_STOP_PIN:
-        // Protoboard: Active HIGH on GPIO 6 (rising edge = light detected)
-        if (events & GPIO_IRQ_EDGE_RISE) {
-            evt = EVT_SENSOR_STOP_ASSERTED;
-        }
-        break;
-
-    case LIFT_UP_PIN:
-        // Protoboard: Active LOW on GPIO 17 (falling edge = switch pressed)
-        if (events & GPIO_IRQ_EDGE_FALL) {
-            evt = EVT_SENSOR_LIFT_UP_ASSERTED;
-        }
-        break;
-
-    case LIFT_DOWN_PIN:
-        // Protoboard: Active LOW on GPIO 18 (falling edge = switch pressed)
-        if (events & GPIO_IRQ_EDGE_FALL) {
-            evt = EVT_SENSOR_LIFT_DOWN_ASSERTED;
-        }
-        break;
-
-    default:
-        break;
-    }
-
-    if (evt != EVT_NONE) {
-        queue_try_add(&event_queue, &evt);
-    }
+    gpio_set_input_enabled(pin, true);
+    busy_wait_us(2);
+    bool val = gpio_get(pin);
+    gpio_set_input_enabled(pin, false);
+    return val;
 }
 
 void button_events_init(void)
 {
     queue_init(&event_queue, sizeof(tt_event_t), 32);
 
-    // Initialize button pins with pull-downs (Protoboard: pins 7, 8, 9, 10, 11)
-    const uint button_pins[] = {
-        CTRL_SPEED_PIN,
-        CTRL_REPEAT_PIN,
-        CTRL_START_PIN,
-        CTRL_CUE_PIN,
-        CTRL_STOP_PIN
-    };
-    for (size_t i = 0; i < sizeof(button_pins) / sizeof(button_pins[0]); i++) {
-        uint pin = button_pins[i];
+    // Initialize button pins with internal pull-downs and IE=0 (RP2350-E9 safe)
+    for (size_t i = 0; i < BTN_COUNT; i++) {
+        uint pin = buttons[i].pin;
         gpio_init(pin);
         gpio_set_dir(pin, GPIO_IN);
         gpio_pull_down(pin);
+        gpio_set_input_enabled(pin, false);
     }
 
-    // Set unified GPIO interrupt callback on RP2040
-    gpio_set_irq_callback(&gpio_irq_handler);
+    // Allow internal pull-downs to discharge any residual charge with IE=0
+    busy_wait_us(500);
 
-    // Enable interrupts for button pins
-    gpio_set_irq_enabled(CTRL_SPEED_PIN, GPIO_IRQ_EDGE_RISE, true);
-    gpio_set_irq_enabled(CTRL_CUE_PIN, GPIO_IRQ_EDGE_RISE, true);
-    gpio_set_irq_enabled(CTRL_START_PIN, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, true);
-    gpio_set_irq_enabled(CTRL_STOP_PIN, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, true);
-    gpio_set_irq_enabled(CTRL_REPEAT_PIN, GPIO_IRQ_EDGE_RISE, true);
+    for (size_t i = 0; i < BTN_COUNT; i++) {
+        bool raw = sample_pin_e9_safe(buttons[i].pin);
+        buttons[i].last_raw = raw;
+        buttons[i].stable_state = raw;
+        buttons[i].integrator = raw ? BTN_INTEGRATOR_MAX : 0;
+    }
+}
 
-    // Enable interrupts for sensor edges (Protoboard active edges)
-    gpio_set_irq_enabled(POS_REST_PIN, GPIO_IRQ_EDGE_FALL, true);
-    gpio_set_irq_enabled(POS_LEADIN_PIN, GPIO_IRQ_EDGE_RISE, true);
-    gpio_set_irq_enabled(POS_STOP_PIN, GPIO_IRQ_EDGE_RISE, true);
-    gpio_set_irq_enabled(LIFT_UP_PIN, GPIO_IRQ_EDGE_FALL, true);
-    gpio_set_irq_enabled(LIFT_DOWN_PIN, GPIO_IRQ_EDGE_FALL, true);
+void button_events_poll(uint32_t dt_ms)
+{
+    (void)dt_ms;
+    for (size_t i = 0; i < BTN_COUNT; i++) {
+        debounced_btn_t *btn = &buttons[i];
+        bool raw = sample_pin_e9_safe(btn->pin);
+        btn->last_raw = raw;
 
-    irq_set_enabled(IO_IRQ_BANK0, true);
+        if (raw) {
+            if (btn->integrator < BTN_INTEGRATOR_MAX) {
+                btn->integrator++;
+            }
+        } else {
+            if (btn->integrator > 0) {
+                btn->integrator--;
+            }
+        }
+
+        if (!btn->stable_state && btn->integrator >= BTN_INTEGRATOR_MAX) {
+            btn->stable_state = true;
+            if (btn->press_evt != EVT_NONE) {
+                queue_try_add(&event_queue, &btn->press_evt);
+            }
+        } else if (btn->stable_state && btn->integrator == 0) {
+            btn->stable_state = false;
+            if (btn->release_evt != EVT_NONE) {
+                queue_try_add(&event_queue, &btn->release_evt);
+            }
+        }
+    }
 }
 
 bool button_events_pop(tt_event_t *event)
@@ -147,27 +117,14 @@ bool button_events_push(tt_event_t event)
     return queue_try_add(&event_queue, &event);
 }
 
-bool is_speed_button_down(void)
-{
-    return gpio_get(CTRL_SPEED_PIN);
-}
+bool is_speed_button_down(void)  { return buttons[BTN_IDX_SPEED].stable_state; }
+bool is_start_button_down(void)  { return buttons[BTN_IDX_START].stable_state; }
+bool is_stop_button_down(void)   { return buttons[BTN_IDX_STOP].stable_state; }
+bool is_cue_button_down(void)    { return buttons[BTN_IDX_CUE].stable_state; }
+bool is_repeat_button_down(void) { return buttons[BTN_IDX_REPEAT].stable_state; }
 
-bool is_start_button_down(void)
-{
-    return gpio_get(CTRL_START_PIN);
-}
-
-bool is_stop_button_down(void)
-{
-    return gpio_get(CTRL_STOP_PIN);
-}
-
-bool is_cue_button_down(void)
-{
-    return gpio_get(CTRL_CUE_PIN);
-}
-
-bool is_repeat_button_down(void)
-{
-    return gpio_get(CTRL_REPEAT_PIN);
-}
+bool get_raw_speed_button(void)  { return buttons[BTN_IDX_SPEED].last_raw; }
+bool get_raw_start_button(void)  { return buttons[BTN_IDX_START].last_raw; }
+bool get_raw_stop_button(void)   { return buttons[BTN_IDX_STOP].last_raw; }
+bool get_raw_cue_button(void)    { return buttons[BTN_IDX_CUE].last_raw; }
+bool get_raw_repeat_button(void) { return buttons[BTN_IDX_REPEAT].last_raw; }

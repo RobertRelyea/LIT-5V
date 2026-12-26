@@ -66,6 +66,7 @@ static void print_help(void)
     console_printf("  cl          : Resume closed-loop PI speed control\n");
     console_printf("  m           : Toggle platter motor on/off directly\n");
     console_printf("  net         : Show wireless network status and IP address\n");
+    console_printf("  diag        : Show live FSM state, limit switches, photodiodes, buttons & AS5600\n");
     console_printf("  ver         : Show current firmware version and build date\n");
     console_printf("  ota         : Enter Wi-Fi Over-The-Air (OTA) firmware update mode\n");
     console_printf("  ? or help   : Show this help menu\n");
@@ -102,6 +103,48 @@ static void handle_serial_char(int c)
                                wireless_serial_is_wifi_connected() ? "CONNECTED" : "CONNECTING...",
                                wireless_serial_get_ip(),
                                WIRELESS_SERIAL_PORT);
+            } else if (strcmp(line_buf, "diag") == 0 || strcmp(line_buf, "status") == 0) {
+                bool mag_det = false, mag_weak = false, mag_strong = false;
+                bool as_ok = as5600_check_magnet(&mag_det, &mag_weak, &mag_strong);
+                console_printf("[Diag] State: %s | Repeat: %d | PlatterEn: %d | DC: %.1f%% | Platter: %.1f/%.1f RPM\n",
+                               turntable_fsm_get_state_name(turntable_fsm_get_state()),
+                               turntable_fsm_is_repeat_enabled() ? 1 : 0,
+                               platter_control_is_enabled() ? 1 : 0,
+                               platter_control_get_duty_cycle(),
+                               platter_control_get_platter_target_rpm(),
+                               platter_control_get_platter_measured_rpm());
+                console_printf("[Diag] Sensors: REST=%d LEADIN=%d STOP_OPT=%d LIFT_UP=%d LIFT_DOWN=%d\n",
+                               is_pos_rest_active() ? 1 : 0,
+                               is_pos_leadin_active() ? 1 : 0,
+                               is_pos_stop_active() ? 1 : 0,
+                               is_lift_up_active() ? 1 : 0,
+                               is_lift_down_active() ? 1 : 0);
+                console_printf("[Diag] Buttons(deb): START=%d STOP=%d CUE=%d SPEED=%d REPEAT=%d | Raw: START=%d STOP=%d CUE=%d SPEED=%d REPEAT=%d\n",
+                               is_start_button_down() ? 1 : 0,
+                               is_stop_button_down() ? 1 : 0,
+                               is_cue_button_down() ? 1 : 0,
+                               is_speed_button_down() ? 1 : 0,
+                               is_repeat_button_down() ? 1 : 0,
+                               get_raw_start_button() ? 1 : 0,
+                               get_raw_stop_button() ? 1 : 0,
+                               get_raw_cue_button() ? 1 : 0,
+                               get_raw_speed_button() ? 1 : 0,
+                               get_raw_repeat_button() ? 1 : 0);
+                uint16_t trk_in = get_tracking_in_adc();
+                uint16_t trk_out = get_tracking_out_adc();
+                int32_t trk_diff = (int32_t)trk_in - (int32_t)trk_out;
+                int32_t trk_zero = turntable_fsm_get_tracking_offset();
+                console_printf("[Diag] Tracking: In=%u Out=%u Diff=%ld Err=%ld Zero=%ld | AS5600: %s (angle=%u mag=%d weak=%d strong=%d)\n",
+                               (unsigned)trk_in,
+                               (unsigned)trk_out,
+                               (long)trk_diff,
+                               (long)(trk_diff - trk_zero),
+                               (long)trk_zero,
+                               as_ok ? "OK" : "NO_RESP",
+                               (unsigned)as5600_get_last_angle(),
+                               mag_det ? 1 : 0,
+                               mag_weak ? 1 : 0,
+                               mag_strong ? 1 : 0);
             } else if (strcmp(line_buf, "ver") == 0 || strcmp(line_buf, "version") == 0) {
 #if LIT5V_ENABLE_OTA
                 boot_info_t binfo;
@@ -155,12 +198,15 @@ static void handle_serial_char(int c)
         print_help();
     } else if (c == 0x08 || c == 0x7F) { // Backspace
         if (buf_pos > 0) buf_pos--;
-    } else if (buf_pos < sizeof(line_buf) - 1) {
+    } else if (c >= 0x20 && c <= 0x7E && buf_pos < sizeof(line_buf) - 1) {
         line_buf[buf_pos++] = (char)c;
     }
 }
 
 #if defined(LIT5V_ENABLE_OTA) && !PICO_RP2040
+
+static volatile bool core1_stop_requested = false;
+static volatile bool core1_stopped = false;
 
 /**
  * Core 1: Dedicated Real-Time Turntable Engine
@@ -191,8 +237,21 @@ static void core1_turntable_main(void)
     absolute_time_t next_wake = get_absolute_time();
 
     while (1) {
-        // 0. High-rate 500 Hz (2 ms) encoder unwrap + closed-loop platter PI tick
+        if (core1_stop_requested) {
+            set_turntable_dc(0);
+            set_tonearm_transport_dc(0, true);
+            set_tonearm_lift_dc(0, true);
+            irq_set_enabled(IO_IRQ_BANK0, false);
+            __dmb();
+            core1_stopped = true;
+            while (1) {
+                tight_loop_contents();
+            }
+        }
+
+        // 0. High-rate 500 Hz (2 ms) encoder unwrap + closed-loop platter PI tick + debounced buttons
         platter_control_tick(FAST_SAMPLE_MS);
+        button_events_poll(FAST_SAMPLE_MS);
 
         control_timer_ms += FAST_SAMPLE_MS;
         if (control_timer_ms >= LOOP_PERIOD_MS) {
@@ -221,7 +280,11 @@ static void core1_turntable_main(void)
 
                 turntable_state_t st = turntable_fsm_get_state();
                 if (st == FSM_STATE_PLAYING || st == FSM_STATE_CUED_UP || platter_control_is_enabled()) {
-                    console_printf("[Status] %-13s | Platter: %4.1f/%4.1f RPM | Motor: %5.1f/%5.1f RPM | Ratio: %5.2f | DC: %4.1f%% | TrkErr: %ld (Zero: %ld)\n",
+                    uint16_t trk_in = get_tracking_in_adc();
+                    uint16_t trk_out = get_tracking_out_adc();
+                    int32_t trk_zero = turntable_fsm_get_tracking_offset();
+                    int32_t trk_err = ((int32_t)trk_in - (int32_t)trk_out) - trk_zero;
+                    console_printf("[Status] %-13s | Platter: %4.1f/%4.1f RPM | Motor: %5.1f/%5.1f RPM | Ratio: %5.2f | DC: %4.1f%% | TrkErr: %ld (In:%u Out:%u Zero:%ld)\n",
                                    turntable_fsm_get_state_name(st),
                                    platter_control_get_platter_target_rpm(),
                                    platter_control_get_platter_measured_rpm(),
@@ -229,8 +292,10 @@ static void core1_turntable_main(void)
                                    platter_control_get_motor_measured_rpm(),
                                    platter_control_get_reduction_ratio(),
                                    platter_control_get_duty_cycle(),
-                                   (long)turntable_fsm_get_centered_tracking_error(),
-                                   (long)turntable_fsm_get_tracking_offset());
+                                   (long)trk_err,
+                                   (unsigned)trk_in,
+                                   (unsigned)trk_out,
+                                   (long)trk_zero);
                 }
             }
         }
@@ -256,6 +321,9 @@ int main()
     ota_confirm_boot_image();
 
 #if defined(LIT5V_ENABLE_OTA) && !PICO_RP2040
+    // 0. Initialize inter-core SPSC rings before launching Core 1
+    wireless_serial_init_rings();
+
     // 1. Launch Core 1: dedicated hard real-time turntable engine & 500 Hz motor loop
     multicore_launch_core1(core1_turntable_main);
 
@@ -268,7 +336,20 @@ int main()
 
         if (ota_is_requested()) {
             printf("[OTA] Entering OTA Update Mode. Stopping Core 1 and motors...\n");
+
+            // Cooperatively park Core 1 so it holds no SDK spinlocks before reset
+            core1_stopped = false;
+            __dmb();
+            core1_stop_requested = true;
+            for (uint32_t waited = 0; waited < 250 && !core1_stopped; waited++) {
+                wireless_serial_poll();
+                sleep_ms(1);
+            }
+
             multicore_reset_core1();
+            core1_stop_requested = false;
+            core1_stopped = false;
+
             set_turntable_dc(0);
             set_tonearm_transport_dc(0, true);
             set_tonearm_lift_dc(0, true);
@@ -296,6 +377,7 @@ int main()
 
     while (1) {
         platter_control_tick(FAST_SAMPLE_MS);
+        button_events_poll(FAST_SAMPLE_MS);
 
         control_timer_ms += FAST_SAMPLE_MS;
         if (control_timer_ms >= LOOP_PERIOD_MS) {
@@ -320,7 +402,11 @@ int main()
 
                 turntable_state_t st = turntable_fsm_get_state();
                 if (st == FSM_STATE_PLAYING || st == FSM_STATE_CUED_UP || platter_control_is_enabled()) {
-                    console_printf("[Status] %-13s | Platter: %4.1f/%4.1f RPM | Motor: %5.1f/%5.1f RPM | Ratio: %5.2f | DC: %4.1f%% | TrkErr: %ld (Zero: %ld)\n",
+                    uint16_t trk_in = get_tracking_in_adc();
+                    uint16_t trk_out = get_tracking_out_adc();
+                    int32_t trk_zero = turntable_fsm_get_tracking_offset();
+                    int32_t trk_err = ((int32_t)trk_in - (int32_t)trk_out) - trk_zero;
+                    console_printf("[Status] %-13s | Platter: %4.1f/%4.1f RPM | Motor: %5.1f/%5.1f RPM | Ratio: %5.2f | DC: %4.1f%% | TrkErr: %ld (In:%u Out:%u Zero:%ld)\n",
                                    turntable_fsm_get_state_name(st),
                                    platter_control_get_platter_target_rpm(),
                                    platter_control_get_platter_measured_rpm(),
@@ -328,8 +414,10 @@ int main()
                                    platter_control_get_motor_measured_rpm(),
                                    platter_control_get_reduction_ratio(),
                                    platter_control_get_duty_cycle(),
-                                   (long)turntable_fsm_get_centered_tracking_error(),
-                                   (long)turntable_fsm_get_tracking_offset());
+                                   (long)trk_err,
+                                   (unsigned)trk_in,
+                                   (unsigned)trk_out,
+                                   (long)trk_zero);
                 }
             }
         }

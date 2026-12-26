@@ -2,11 +2,14 @@
 #include "lit5v_gpio.h"
 #include "platter_control.h"
 #include "ota_updater.h"
+#include "wireless_serial.h"
 #include <stdio.h>
 
-#define TIMEOUT_LIFT_MS      6000  // Max allowed time for tonearm lift motor
+#define TIMEOUT_LIFT_MS      12000 // Max allowed time for tonearm lift motor (lowering takes ~5.5s at 65%)
 #define TIMEOUT_SEEK_MS      15000 // Max allowed time for tonearm transport seek
 #define TIMEOUT_RETURN_MS    15000 // Max allowed time for tonearm transport return
+#define LEADIN_DEBOUNCE_MS   40    // Require lead-in photodiode HIGH for 40 ms continuously
+#define STOP_OPT_DEBOUNCE_MS 40    // Require end-of-record photodiode HIGH for 40 ms continuously
 
 static turntable_state_t current_state = FSM_STATE_REST_DOWN;
 static turntable_state_t next_state_after_raise = FSM_STATE_REST_UP;
@@ -16,7 +19,12 @@ static uint32_t state_time_ms = 0;
 static bool repeat_enabled = false;
 static uint32_t leadin_bias_ms = DEFAULT_LEADIN_BIAS_MS;
 static uint32_t leadin_bias_elapsed_ms = 0;
+static uint32_t leadin_high_ms = 0;
+static uint32_t leadin_low_ms = 0;
+static uint32_t stop_opt_high_ms = 0;
 static bool leadin_sensor_latched = false;
+static bool leadin_while_rest_logged = false;
+static bool cued_saw_leadin = false;
 static int32_t tracking_zero_offset = 0;
 static bool tracking_zeroed_this_drop = false;
 
@@ -44,14 +52,33 @@ const char* turntable_fsm_get_state_name(turntable_state_t state)
     return "UNKNOWN";
 }
 
+static const char* button_event_name(tt_event_t event)
+{
+    switch (event) {
+    case EVT_BTN_START_PRESS:   return "START_PRESS";
+    case EVT_BTN_START_RELEASE: return "START_RELEASE";
+    case EVT_BTN_STOP_PRESS:    return "STOP_PRESS";
+    case EVT_BTN_STOP_RELEASE:  return "STOP_RELEASE";
+    case EVT_BTN_CUE_PRESS:     return "CUE_PRESS";
+    case EVT_BTN_REPEAT_PRESS:  return "REPEAT_PRESS";
+    case EVT_SPEED_TOGGLE:      return "SPEED_TOGGLE";
+    default:                    return NULL;
+    }
+}
+
 static void transition_to(turntable_state_t new_state)
 {
-    printf("[FSM] %s -> %s\n", turntable_fsm_get_state_name(current_state),
-                               turntable_fsm_get_state_name(new_state));
+    wireless_serial_printf("[FSM] %s -> %s\n", turntable_fsm_get_state_name(current_state),
+                                               turntable_fsm_get_state_name(new_state));
     current_state = new_state;
     state_time_ms = 0;
     leadin_bias_elapsed_ms = 0;
+    leadin_high_ms = 0;
+    leadin_low_ms = 0;
+    stop_opt_high_ms = 0;
     leadin_sensor_latched = false;
+    leadin_while_rest_logged = false;
+    cued_saw_leadin = false;
     tracking_zeroed_this_drop = false;
 }
 
@@ -62,7 +89,7 @@ void turntable_fsm_zero_tracking(void)
         sum += get_tracking_error();
     }
     tracking_zero_offset = sum / 16;
-    printf("[FSM] Auto-zeroed tracking sensor offset: %ld\n", (long)tracking_zero_offset);
+    wireless_serial_printf("[FSM] Auto-zeroed tracking sensor offset: %ld\n", (long)tracking_zero_offset);
 }
 
 int32_t turntable_fsm_get_tracking_offset(void)
@@ -77,7 +104,7 @@ int32_t turntable_fsm_get_centered_tracking_error(void)
 
 static void trigger_fault(const char* reason)
 {
-    printf("[FSM ERROR] %s! Entering FAULT safe shutdown.\n", reason);
+    wireless_serial_printf("[FSM ERROR] %s! Entering FAULT safe shutdown.\n", reason);
     set_tonearm_transport_dc(0, true);
     set_tonearm_lift_dc(0, true);
     platter_control_enable(false);
@@ -114,10 +141,10 @@ void turntable_fsm_init(void)
 
     // Check physical sensors at startup
     if (!is_pos_rest_active()) {
-        printf("[FSM] Tonearm not on rest post at startup. Initiating safe return...\n");
+        wireless_serial_printf("[FSM] Tonearm not on rest post at startup. Initiating safe return...\n");
         start_lift_raising(FSM_STATE_RETURNING_MOVE);
     } else {
-        printf("[FSM] Initialized at REST_DOWN.\n");
+        wireless_serial_printf("[FSM] Initialized at REST_DOWN.\n");
     }
 }
 
@@ -125,15 +152,21 @@ void turntable_fsm_handle_event(tt_event_t event)
 {
     if (event == EVT_NONE) return;
 
+    const char *btn_name = button_event_name(event);
+    if (btn_name) {
+        wireless_serial_printf("[FSM] Button: %s (state=%s)\n",
+                               btn_name, turntable_fsm_get_state_name(current_state));
+    }
+
     // Global events applicable across states
     if (event == EVT_BTN_REPEAT_PRESS) {
         if (current_state == FSM_STATE_REST_DOWN && is_stop_button_down()) {
-            printf("[FSM] STOP + REPEAT combo detected in REST_DOWN -> Requesting OTA Mode...\n");
+            wireless_serial_printf("[FSM] STOP + REPEAT combo detected in REST_DOWN -> Requesting OTA Mode...\n");
             ota_request_server();
             return;
         }
         repeat_enabled = !repeat_enabled;
-        printf("[FSM] Repeat: %s\n", repeat_enabled ? "ENABLED" : "DISABLED");
+        wireless_serial_printf("[FSM] Repeat: %s\n", repeat_enabled ? "ENABLED" : "DISABLED");
         return;
     }
 
@@ -176,23 +209,21 @@ void turntable_fsm_handle_event(tt_event_t event)
         if (event == EVT_BTN_CUE_PRESS) {
             set_tonearm_transport_dc(0, true);
             start_lift_lowering(FSM_STATE_PLAYING);
-        } else if (event == EVT_BTN_STOP_PRESS) {
-            set_tonearm_transport_dc(0, true);
-            transition_to(FSM_STATE_RETURNING_MOVE);
         }
+        // START and STOP while cued up are handled as hold-to-jog in turntable_fsm_tick()
         break;
 
     case FSM_STATE_SEEK_LEADIN:
     case FSM_STATE_REPEAT_SEEK:
         if (event == EVT_BTN_STOP_PRESS) {
-            set_tonearm_transport_dc(0, true);
+            set_tonearm_transport_dc(80, false);
             transition_to(FSM_STATE_RETURNING_MOVE);
         }
         break;
 
     case FSM_STATE_FAULT:
         if (event == EVT_BTN_STOP_PRESS) {
-            printf("[FSM] Clearing fault, returning to safe rest.\n");
+            wireless_serial_printf("[FSM] Clearing fault, returning to safe rest.\n");
             start_lift_raising(FSM_STATE_RETURNING_MOVE);
         }
         break;
@@ -210,6 +241,7 @@ void turntable_fsm_tick(uint32_t dt_ms)
     case FSM_STATE_LIFT_RAISING:
         if (is_lift_up_active()) {
             set_tonearm_lift_dc(0, true);
+            wireless_serial_printf("[FSM] Lift UP reached in %lu ms\n", (unsigned long)state_time_ms);
             if (next_state_after_raise == FSM_STATE_SEEK_LEADIN) {
                 set_tonearm_transport_dc(80, true);
             } else if (next_state_after_raise == FSM_STATE_RETURNING_MOVE) {
@@ -231,6 +263,7 @@ void turntable_fsm_tick(uint32_t dt_ms)
         }
         if (is_lift_down_active()) {
             set_tonearm_lift_dc(0, true);
+            wireless_serial_printf("[FSM] Lift DOWN reached in %lu ms\n", (unsigned long)state_time_ms);
             transition_to(next_state_after_lower);
         } else if (state_time_ms > TIMEOUT_LIFT_MS) {
             trigger_fault("Lift lowering timeout");
@@ -238,9 +271,25 @@ void turntable_fsm_tick(uint32_t dt_ms)
         break;
 
     case FSM_STATE_SEEK_LEADIN:
-        if (!leadin_sensor_latched && is_pos_leadin_active()) {
-            leadin_sensor_latched = true;
-            leadin_bias_elapsed_ms = 0;
+        if (!leadin_sensor_latched) {
+            if (is_pos_rest_active()) {
+                // Ignore lead-in sensor until carriage has physically left the rest post
+                leadin_high_ms = 0;
+                if (is_pos_leadin_active() && !leadin_while_rest_logged) {
+                    wireless_serial_printf("[FSM] Ignoring LEADIN=1 while still on REST post\n");
+                    leadin_while_rest_logged = true;
+                }
+            } else if (is_pos_leadin_active()) {
+                leadin_high_ms += dt_ms;
+                if (leadin_high_ms >= LEADIN_DEBOUNCE_MS) {
+                    leadin_sensor_latched = true;
+                    leadin_bias_elapsed_ms = 0;
+                    wireless_serial_printf("[FSM] Lead-in sensor detected after %lu ms\n",
+                                           (unsigned long)state_time_ms);
+                }
+            } else {
+                leadin_high_ms = 0;
+            }
         }
         if (leadin_sensor_latched) {
             if (leadin_bias_elapsed_ms >= leadin_bias_ms) {
@@ -255,17 +304,22 @@ void turntable_fsm_tick(uint32_t dt_ms)
         break;
 
     case FSM_STATE_PLAYING:
-        // Check for end of record
+        // Check for end of record (debounced to reject motor EMI glitches)
         if (is_pos_stop_active()) {
-            set_tonearm_transport_dc(0, true);
-            if (repeat_enabled) {
-                printf("[FSM] End of record. Repeat active -> Returning to leadin.\n");
-                start_lift_raising(FSM_STATE_REPEAT_SEEK);
-            } else {
-                printf("[FSM] End of record. Auto-returning tonearm...\n");
-                start_lift_raising(FSM_STATE_RETURNING_MOVE);
+            stop_opt_high_ms += dt_ms;
+            if (stop_opt_high_ms >= STOP_OPT_DEBOUNCE_MS) {
+                set_tonearm_transport_dc(0, true);
+                if (repeat_enabled) {
+                    wireless_serial_printf("[FSM] End of record. Repeat active -> Returning to leadin.\n");
+                    start_lift_raising(FSM_STATE_REPEAT_SEEK);
+                } else {
+                    wireless_serial_printf("[FSM] End of record. Auto-returning tonearm...\n");
+                    start_lift_raising(FSM_STATE_RETURNING_MOVE);
+                }
+                break;
             }
-            break;
+        } else {
+            stop_opt_high_ms = 0;
         }
 
         // Closed-loop tonearm tracking relative to auto-zeroed center
@@ -284,13 +338,71 @@ void turntable_fsm_tick(uint32_t dt_ms)
         break;
 
     case FSM_STATE_CUED_UP:
-        // Manual jog while paused over record
-        if (is_start_button_down() && !is_pos_stop_active()) {
-            set_tonearm_transport_dc(60, true);  // Jog forward (inward)
+        // Manual jog while paused over record:
+        //   START held -> jog inward up to inner end-of-record limit
+        //   STOP held  -> jog outward; once passing outward past the LP lead-in sensor
+        //                 (or reaching REST), automatically finish returning to rest
+        if (is_start_button_down()) {
+            cued_saw_leadin = false;
+            leadin_high_ms = 0;
+            leadin_low_ms = 0;
+            if (is_pos_stop_active()) {
+                stop_opt_high_ms += dt_ms;
+            } else {
+                stop_opt_high_ms = 0;
+            }
+            if (stop_opt_high_ms < STOP_OPT_DEBOUNCE_MS) {
+                set_tonearm_transport_dc(60, true);  // Jog forward (inward)
+            } else {
+                set_tonearm_transport_dc(0, true);   // Reached inner record limit
+            }
         } else if (is_stop_button_down()) {
-            set_tonearm_transport_dc(60, false); // Jog backward (outward)
+            stop_opt_high_ms = 0;
+            if (is_pos_rest_active()) {
+                wireless_serial_printf("[FSM] Reached rest post while jogging outward -> returning.\n");
+                set_tonearm_transport_dc(0, true);
+                transition_to(FSM_STATE_RETURNING_MOVE);
+                break;
+            }
+            if (!cued_saw_leadin) {
+                if (is_pos_leadin_active()) {
+                    leadin_high_ms += dt_ms;
+                    if (leadin_high_ms >= LEADIN_DEBOUNCE_MS) {
+                        cued_saw_leadin = true;
+                        leadin_low_ms = 0;
+                        wireless_serial_printf("[FSM] Outward jog reached LP lead-in zone.\n");
+                    }
+                } else {
+                    leadin_high_ms = 0;
+                }
+                set_tonearm_transport_dc(60, false); // Jog backward (outward)
+            } else {
+                if (!is_pos_leadin_active()) {
+                    leadin_low_ms += dt_ms;
+                    if (leadin_low_ms >= LEADIN_DEBOUNCE_MS) {
+                        wireless_serial_printf("[FSM] Passed LP start limit while jogging outward -> returning to rest.\n");
+                        set_tonearm_transport_dc(80, false);
+                        transition_to(FSM_STATE_RETURNING_MOVE);
+                        break;
+                    }
+                } else {
+                    leadin_low_ms = 0;
+                }
+                set_tonearm_transport_dc(60, false); // Continue jogging outward across LP edge
+            }
         } else {
             set_tonearm_transport_dc(0, true);   // Stopped
+            stop_opt_high_ms = 0;
+            leadin_low_ms = 0;
+            // Latch if currently stationary inside the LP lead-in zone
+            if (!cued_saw_leadin && is_pos_leadin_active()) {
+                leadin_high_ms += dt_ms;
+                if (leadin_high_ms >= LEADIN_DEBOUNCE_MS) {
+                    cued_saw_leadin = true;
+                }
+            } else if (!is_pos_leadin_active()) {
+                leadin_high_ms = 0;
+            }
         }
         break;
 
@@ -298,6 +410,8 @@ void turntable_fsm_tick(uint32_t dt_ms)
         if (is_pos_rest_active()) {
             set_tonearm_transport_dc(0, true);
             platter_control_enable(false);
+            wireless_serial_printf("[FSM] Rest post reached in %lu ms -> lowering.\n",
+                                   (unsigned long)state_time_ms);
             start_lift_lowering(FSM_STATE_REST_DOWN);
         } else if (state_time_ms > TIMEOUT_RETURN_MS) {
             trigger_fault("Return transport timeout");
@@ -305,15 +419,20 @@ void turntable_fsm_tick(uint32_t dt_ms)
         break;
 
     case FSM_STATE_REPEAT_SEEK:
-        // Move backward until we reach or pass lead-in
+        // Move backward until we reach or pass lead-in (debounced)
         if (is_pos_leadin_active()) {
-            set_tonearm_transport_dc(0, true);
-            start_lift_lowering(FSM_STATE_PLAYING);
-        } else {
-            set_tonearm_transport_dc(80, false);
-            if (state_time_ms > TIMEOUT_RETURN_MS) {
-                trigger_fault("Repeat seek timeout");
+            leadin_high_ms += dt_ms;
+            if (leadin_high_ms >= LEADIN_DEBOUNCE_MS) {
+                set_tonearm_transport_dc(0, true);
+                start_lift_lowering(FSM_STATE_PLAYING);
+                break;
             }
+        } else {
+            leadin_high_ms = 0;
+        }
+        set_tonearm_transport_dc(80, false);
+        if (state_time_ms > TIMEOUT_RETURN_MS) {
+            trigger_fault("Repeat seek timeout");
         }
         break;
 
@@ -336,7 +455,7 @@ void turntable_fsm_set_leadin_bias_ms(uint32_t bias_ms)
 {
     if (bias_ms > 3000) bias_ms = 3000;
     leadin_bias_ms = bias_ms;
-    printf("[FSM] Lead-in inward bias set to: %lu ms\n", (unsigned long)leadin_bias_ms);
+    wireless_serial_printf("[FSM] Lead-in inward bias set to: %lu ms\n", (unsigned long)leadin_bias_ms);
 }
 
 uint32_t turntable_fsm_get_leadin_bias_ms(void)

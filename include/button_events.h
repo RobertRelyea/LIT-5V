@@ -21,9 +21,15 @@ typedef enum {
 } tt_event_t;
 
 /**
- * Initialize GPIO edge interrupts, debounce timers, and thread-safe event queue.
+ * Initialize button GPIOs, debounce state, and thread-safe event queue.
  */
 void button_events_init(void);
+
+/**
+ * Poll all control buttons with level-qualified debouncing.
+ * Call periodically (e.g., at 500 Hz / 2 ms) from the control loop.
+ */
+void button_events_poll(uint32_t dt_ms);
 
 /**
  * Non-blocking pop of the next queued event.
@@ -44,5 +50,14 @@ bool is_start_button_down(void);
 bool is_stop_button_down(void);
 bool is_cue_button_down(void);
 bool is_repeat_button_down(void);
+
+/**
+ * Latest raw sampled button levels (sampled safely with RP2350-E9 IE-gating).
+ */
+bool get_raw_speed_button(void);
+bool get_raw_start_button(void);
+bool get_raw_stop_button(void);
+bool get_raw_cue_button(void);
+bool get_raw_repeat_button(void);
 
 #endif // BUTTON_EVENTS_H

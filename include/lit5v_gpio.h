@@ -80,6 +80,8 @@ bool is_pos_leadin_active(void);
 bool is_pos_stop_active(void);
 bool is_lift_up_active(void);
 bool is_lift_down_active(void);
+uint16_t get_tracking_in_adc(void);
+uint16_t get_tracking_out_adc(void);
 int32_t get_tracking_error(void);
 
 // Subsystem Initializers

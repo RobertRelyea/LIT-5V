@@ -1,4 +1,5 @@
 #include "wireless_serial.h"
+#include "ota_updater.h"
 
 #if defined(LIT5V_ENABLE_OTA) && !PICO_RP2040
 
@@ -23,6 +24,7 @@ static uint8_t tx_storage[TELEMETRY_TX_RING_SIZE];
 static spsc_ring_t rx_ring;
 static spsc_ring_t tx_ring;
 
+static volatile bool rings_initialized = false;
 static volatile bool client_connected = false;
 static volatile bool wifi_connected = false;
 static char current_ip_str[20] = "0.0.0.0";
@@ -113,7 +115,7 @@ static err_t tcp_server_accept(void *arg, struct tcp_pcb *newpcb, err_t err)
 
     const char *welcome =
         "\r\n=========================================\r\n"
-        "  Mitsubishi LT-5V Wireless CLI (v1.6)   \r\n"
+        "  Mitsubishi LT-5V Wireless CLI (v" LIT5V_FIRMWARE_VERSION ")   \r\n"
         "=========================================\r\n"
         "Connected to wireless serial bridge.\r\n"
         "Type '?' or 'help' for commands.\r\n\r\n> ";
@@ -147,13 +149,21 @@ static bool start_tcp_listener(void)
     return true;
 }
 
+void wireless_serial_init_rings(void)
+{
+    if (!rings_initialized) {
+        spsc_ring_init(&rx_ring, rx_storage, CLI_RX_RING_SIZE);
+        spsc_ring_init(&tx_ring, tx_storage, TELEMETRY_TX_RING_SIZE);
+        rings_initialized = true;
+    }
+}
+
 // -------------------------------------------------------------------------
 // Core 0 Wi-Fi & I/O Bridge Implementation
 // -------------------------------------------------------------------------
 bool wireless_serial_init(void)
 {
-    spsc_ring_init(&rx_ring, rx_storage, CLI_RX_RING_SIZE);
-    spsc_ring_init(&tx_ring, tx_storage, TELEMETRY_TX_RING_SIZE);
+    wireless_serial_init_rings();
 
     client_connected = false;
     wifi_connected = false;
@@ -269,6 +279,9 @@ void wireless_serial_stop(void)
 size_t wireless_serial_write(const char *buf, size_t len)
 {
     if (!buf || len == 0) return 0;
+    if (!rings_initialized) {
+        return fwrite(buf, 1, len, stdout);
+    }
     return (size_t)spsc_ring_write(&tx_ring, (const uint8_t *)buf, (uint32_t)len);
 }
 

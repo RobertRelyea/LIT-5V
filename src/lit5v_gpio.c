@@ -100,12 +100,22 @@ void init_tonearm_tracking_gpio(void)
     gpio_pull_down(TRACK_OUT_PIN);
 }
 
-int32_t get_tracking_error(void)
+uint16_t get_tracking_in_adc(void)
 {
     adc_select_input(TRACK_IN_ADC);
-    int32_t track_in_val = (int32_t)adc_read();
+    return adc_read();
+}
+
+uint16_t get_tracking_out_adc(void)
+{
     adc_select_input(TRACK_OUT_ADC);
-    int32_t track_out_val = (int32_t)adc_read();
+    return adc_read();
+}
+
+int32_t get_tracking_error(void)
+{
+    int32_t track_in_val = (int32_t)get_tracking_in_adc();
+    int32_t track_out_val = (int32_t)get_tracking_out_adc();
 
     return track_in_val - track_out_val;
 }
@@ -161,15 +171,17 @@ void init_tonearm_transport_gpio(void)
     gpio_set_dir(POS_REST_PIN, GPIO_IN);
     gpio_pull_up(POS_REST_PIN);
 
-    // Stop photodiode (Protoboard: Active HIGH on GPIO 6)
+    // Stop photodiode (Protoboard: Active HIGH on GPIO 6; keep IE=0 between reads for RP2350-E9)
     gpio_init(POS_STOP_PIN);
     gpio_set_dir(POS_STOP_PIN, GPIO_IN);
     gpio_disable_pulls(POS_STOP_PIN);
+    gpio_set_input_enabled(POS_STOP_PIN, false);
 
-    // Lead-in photodiode (Protoboard: Active HIGH on GPIO 4)
+    // Lead-in photodiode (Protoboard: Active HIGH on GPIO 4; keep IE=0 between reads for RP2350-E9)
     gpio_init(POS_LEADIN_PIN);
     gpio_set_dir(POS_LEADIN_PIN, GPIO_IN);
     gpio_disable_pulls(POS_LEADIN_PIN);
+    gpio_set_input_enabled(POS_LEADIN_PIN, false);
 }
 
 void init_led_gpio(void)
@@ -203,12 +215,20 @@ bool is_pos_rest_active(void)
 
 bool is_pos_leadin_active(void)
 {
-    return gpio_get(POS_LEADIN_PIN); // Active HIGH
+    gpio_set_input_enabled(POS_LEADIN_PIN, true);
+    busy_wait_us(2);
+    bool val = gpio_get(POS_LEADIN_PIN);
+    gpio_set_input_enabled(POS_LEADIN_PIN, false);
+    return val; // Active HIGH
 }
 
 bool is_pos_stop_active(void)
 {
-    return gpio_get(POS_STOP_PIN); // Active HIGH
+    gpio_set_input_enabled(POS_STOP_PIN, true);
+    busy_wait_us(2);
+    bool val = gpio_get(POS_STOP_PIN);
+    gpio_set_input_enabled(POS_STOP_PIN, false);
+    return val; // Active HIGH
 }
 
 bool is_lift_up_active(void)
