@@ -15,4 +15,6 @@ build_pico1/
 build_pico2/
 build_pico2_w/
 .env.ota
+.env.ota*
+!.env.ota.example
 serial_log.txt

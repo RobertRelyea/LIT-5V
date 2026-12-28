@@ -75,13 +75,13 @@ static void __no_inline_not_in_flash_func(write_page_to_flash)(uint32_t offset, 
 }
 
 // Feedforward duty cycle baselines
-#define FF_DUTY_33             35.0f
+#define FF_DUTY_33             33.3f
 #define FF_DUTY_45             48.0f
 
-// PI + Quartz-PLL Controller Gains (tuned for low-lag 1-rev AS5600 estimator)
+// PI + optional Quartz-PLL Controller Gains (tuned for belt-drive stability)
 #define DEFAULT_KP_MOTOR       0.055f // % duty per RPM velocity error
 #define DEFAULT_KI_MOTOR       0.060f // % duty per (RPM * s) integral trim
-#define DEFAULT_KPHASE_MOTOR   12.0f  // % duty per revolution of crystal-locked phase lag
+#define DEFAULT_KPHASE_MOTOR   0.0f   // Disabled by default (belt compliance + PI integrator conflict)
 #define MAX_I_TERM             25.0f
 #define MAX_PHASE_ERR_REVS     0.25   // Clamp phase error to +-90 deg motor shaft
 
@@ -100,6 +100,7 @@ static float manual_duty_pct = 0.0f;
 
 static float current_duty = 0.0f;
 static float integrator = 0.0f; // Stores accumulated I-term duty (%)
+static bool ramp_clamped = false;
 static uint64_t last_tick_us = 0;
 static bool encoder_available = false;
 
@@ -144,7 +145,9 @@ void platter_control_init(void)
     manual_duty_pct = 0.0f;
     current_duty = 0.0f;
     integrator = 0.0f;
+    ramp_clamped = false;
     set_turntable_duty(0.0f);
+    set_strobe_led_enabled(false);
     update_encoder_window();
     reset_phase_lock();
 
@@ -162,9 +165,11 @@ void platter_control_enable(bool enable)
     if (motor_enabled == enable) return;
 
     motor_enabled = enable;
+    set_strobe_led_enabled(enable);
     if (!enable) {
         current_duty = 0.0f;
         integrator = 0.0f;
+        ramp_clamped = false;
         reset_phase_lock();
         set_turntable_duty(0.0f);
         wireless_serial_printf("Platter motor stopped\n");
@@ -420,7 +425,7 @@ void __not_in_flash_func(platter_control_tick)(uint32_t dt_ms)
             }
 
             float phase_term = 0.0f;
-            if (phase_locked) {
+            if (phase_locked && kphase_motor > 0.0f) {
                 double expected_revs = ((double)motor_target_rpm / 60.0) * (double)dt_sec;
                 double actual_revs = phase_spin_sign * ((double)(cur_counts - last_phase_counts) / (double)AS5600_CPR);
                 last_phase_counts = cur_counts;
@@ -431,11 +436,12 @@ void __not_in_flash_func(platter_control_tick)(uint32_t dt_ms)
 
                 phase_term = kphase_motor * (float)phase_error_revs;
             } else {
+                phase_error_revs = 0.0;
                 last_phase_counts = cur_counts;
             }
 
-            // Anti-windup: accumulate directly into I-term duty if not saturated
-            if (current_duty > 0.0f && current_duty < 100.0f) {
+            // Anti-windup: only integrate when output is neither saturated nor ramp-clamped during spin-up
+            if (current_duty > 0.0f && current_duty < 100.0f && !ramp_clamped) {
                 integrator += (ki_motor * motor_error * dt_sec);
                 if (integrator > MAX_I_TERM) integrator = MAX_I_TERM;
                 if (integrator < -MAX_I_TERM) integrator = -MAX_I_TERM;
@@ -450,15 +456,18 @@ void __not_in_flash_func(platter_control_tick)(uint32_t dt_ms)
         }
     }
 
-    // Rate limiter: gentle during spin-up, responsive once quartz-locked
+    // Rate limiter: gentle during spin-up, responsive once locked near target speed
     float ramp_rate = phase_locked ? MAX_RAMP_RATE_LOCKED : MAX_RAMP_RATE_SPINUP;
     float max_delta = ramp_rate * dt_sec;
     if (commanded_duty > current_duty + max_delta) {
         current_duty += max_delta;
+        ramp_clamped = true;
     } else if (commanded_duty < current_duty - max_delta) {
         current_duty -= max_delta;
+        ramp_clamped = true;
     } else {
         current_duty = commanded_duty;
+        ramp_clamped = false;
     }
 
     // Output clamping

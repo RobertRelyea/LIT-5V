@@ -50,7 +50,7 @@
 #define LED_LEADIN_PIN  2    // LP lead-in IR illuminator LED (Active HIGH)
 #define LED_SINGLE_PIN  3    // 7" single IR illuminator LED (Active HIGH)
 #define LED_END_PIN     5    // End-of-record IR illuminator LED (Active HIGH)
-#define LED_TT_PIN      26   // Platter strobe illuminator LED (PWM 60Hz 10%)
+#define LED_TT_PIN      26   // Platter strobe illuminator LED (PWM 120Hz 10%, active while spinning)
 
 //// AS5600 Magnetic Encoder (I2C)
 // Configured on i2c0: GPIO 12 (SDA, pin 16) and GPIO 13 (SCL, pin 17)
@@ -63,9 +63,14 @@
 //// PWM Frequencies
 #define MOTOR_PWM_FREQ_HZ   20000 // 20 kHz for transport & lift motors
 #define PLATTER_PWM_FREQ_HZ 40000 // 40 kHz ultrasonic for platter motor
+#define STROBE_PWM_FREQ_HZ  120   // 120 Hz (60 Hz AC full-wave equivalent) for platter strobe dots
+#define STROBE_PWM_DUTY_PCT 10    // 10% strobe pulse duty cycle for crisp dots
 
 // PWM Utility
 uint32_t pwm_set_freq_duty(uint slice_num, uint chan, uint32_t f, int d);
+
+// Strobe Illuminator Control
+void set_strobe_led_enabled(bool enabled);
 
 // Motor Actuation
 void set_motor_pwm(uint32_t duty_cycle, bool direction, uint fwd_pin, uint rev_pin);

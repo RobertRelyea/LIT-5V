@@ -3,6 +3,7 @@
 
 #if defined(LIT5V_ENABLE_OTA) && !PICO_RP2040
 
+#include "net_secrets.h"
 #include "pico/stdlib.h"
 #include "pico/multicore.h"
 #include "pico/cyw43_arch.h"

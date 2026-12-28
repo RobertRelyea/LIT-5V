@@ -25,8 +25,11 @@ static uint32_t stop_opt_high_ms = 0;
 static bool leadin_sensor_latched = false;
 static bool leadin_while_rest_logged = false;
 static bool cued_saw_leadin = false;
+static uint32_t virtual_jog_in_ms = 0;
+static uint32_t virtual_jog_out_ms = 0;
 static int32_t tracking_zero_offset = 0;
 static bool tracking_zeroed_this_drop = false;
+static char last_fault_reason[48] = "None";
 
 static const char* state_names[] = {
     "REST_DOWN",
@@ -70,6 +73,9 @@ static void transition_to(turntable_state_t new_state)
 {
     wireless_serial_printf("[FSM] %s -> %s\n", turntable_fsm_get_state_name(current_state),
                                                turntable_fsm_get_state_name(new_state));
+    if (current_state == FSM_STATE_FAULT && new_state != FSM_STATE_FAULT) {
+        snprintf(last_fault_reason, sizeof(last_fault_reason), "None");
+    }
     current_state = new_state;
     state_time_ms = 0;
     leadin_bias_elapsed_ms = 0;
@@ -79,6 +85,8 @@ static void transition_to(turntable_state_t new_state)
     leadin_sensor_latched = false;
     leadin_while_rest_logged = false;
     cued_saw_leadin = false;
+    virtual_jog_in_ms = 0;
+    virtual_jog_out_ms = 0;
     tracking_zeroed_this_drop = false;
 }
 
@@ -104,7 +112,8 @@ int32_t turntable_fsm_get_centered_tracking_error(void)
 
 static void trigger_fault(const char* reason)
 {
-    wireless_serial_printf("[FSM ERROR] %s! Entering FAULT safe shutdown.\n", reason);
+    snprintf(last_fault_reason, sizeof(last_fault_reason), "%s", reason ? reason : "Unknown fault");
+    wireless_serial_printf("[FSM ERROR] %s! Entering FAULT safe shutdown.\n", last_fault_reason);
     set_tonearm_transport_dc(0, true);
     set_tonearm_lift_dc(0, true);
     platter_control_enable(false);
@@ -338,11 +347,22 @@ void turntable_fsm_tick(uint32_t dt_ms)
         break;
 
     case FSM_STATE_CUED_UP:
-        // Manual jog while paused over record:
-        //   START held -> jog inward up to inner end-of-record limit
-        //   STOP held  -> jog outward; once passing outward past the LP lead-in sensor
-        //                 (or reaching REST), automatically finish returning to rest
-        if (is_start_button_down()) {
+        // Manual jog while paused over record (physical hold OR virtual timed pulse):
+        //   START -> jog inward up to inner end-of-record limit
+        //   STOP  -> jog outward; once passing outward past the LP lead-in sensor
+        //            (or reaching REST), automatically finish returning to rest
+        {
+        bool jog_in  = is_start_button_down() || (virtual_jog_in_ms > 0);
+        bool jog_out = is_stop_button_down()  || (virtual_jog_out_ms > 0);
+
+        if (virtual_jog_in_ms > 0) {
+            virtual_jog_in_ms = (virtual_jog_in_ms > dt_ms) ? (virtual_jog_in_ms - dt_ms) : 0;
+        }
+        if (virtual_jog_out_ms > 0) {
+            virtual_jog_out_ms = (virtual_jog_out_ms > dt_ms) ? (virtual_jog_out_ms - dt_ms) : 0;
+        }
+
+        if (jog_in) {
             cued_saw_leadin = false;
             leadin_high_ms = 0;
             leadin_low_ms = 0;
@@ -356,7 +376,7 @@ void turntable_fsm_tick(uint32_t dt_ms)
             } else {
                 set_tonearm_transport_dc(0, true);   // Reached inner record limit
             }
-        } else if (is_stop_button_down()) {
+        } else if (jog_out) {
             stop_opt_high_ms = 0;
             if (is_pos_rest_active()) {
                 wireless_serial_printf("[FSM] Reached rest post while jogging outward -> returning.\n");
@@ -404,6 +424,7 @@ void turntable_fsm_tick(uint32_t dt_ms)
                 leadin_high_ms = 0;
             }
         }
+        }
         break;
 
     case FSM_STATE_RETURNING_MOVE:
@@ -449,6 +470,109 @@ turntable_state_t turntable_fsm_get_state(void)
 bool turntable_fsm_is_repeat_enabled(void)
 {
     return repeat_enabled;
+}
+
+void turntable_fsm_set_repeat_enabled(bool enabled)
+{
+    if (repeat_enabled != enabled) {
+        repeat_enabled = enabled;
+        wireless_serial_printf("[FSM] Repeat: %s\n", repeat_enabled ? "ENABLED" : "DISABLED");
+    }
+}
+
+void turntable_fsm_toggle_repeat(void)
+{
+    turntable_fsm_set_repeat_enabled(!repeat_enabled);
+}
+
+void turntable_fsm_virtual_start(void)
+{
+    if (current_state == FSM_STATE_CUED_UP) {
+        virtual_jog_out_ms = 0;
+        virtual_jog_in_ms = VIRTUAL_JOG_PULSE_MS;
+        wireless_serial_printf("[FSM] Virtual START jog inward (%u ms)\n",
+                               (unsigned)VIRTUAL_JOG_PULSE_MS);
+    } else {
+        turntable_fsm_handle_event(EVT_BTN_START_PRESS);
+    }
+}
+
+void turntable_fsm_virtual_stop(void)
+{
+    if (current_state == FSM_STATE_CUED_UP) {
+        virtual_jog_in_ms = 0;
+        virtual_jog_out_ms = VIRTUAL_JOG_PULSE_MS;
+        wireless_serial_printf("[FSM] Virtual STOP jog outward (%u ms)\n",
+                               (unsigned)VIRTUAL_JOG_PULSE_MS);
+    } else {
+        turntable_fsm_handle_event(EVT_BTN_STOP_PRESS);
+    }
+}
+
+void turntable_fsm_panic_stop(void)
+{
+    wireless_serial_printf("[FSM] Panic Stop requested (state=%s)\n",
+                           turntable_fsm_get_state_name(current_state));
+    virtual_jog_in_ms = 0;
+    virtual_jog_out_ms = 0;
+
+    switch (current_state) {
+    case FSM_STATE_REST_DOWN:
+        set_tonearm_transport_dc(0, true);
+        set_tonearm_lift_dc(0, true);
+        platter_control_enable(false);
+        break;
+
+    case FSM_STATE_REST_UP:
+        set_tonearm_transport_dc(0, true);
+        platter_control_enable(false);
+        start_lift_lowering(FSM_STATE_REST_DOWN);
+        break;
+
+    case FSM_STATE_RETURNING_LIFT:
+    case FSM_STATE_RETURNING_MOVE:
+    case FSM_STATE_RETURNING_LOWER:
+        break;
+
+    case FSM_STATE_LIFT_RAISING:
+        set_tonearm_transport_dc(0, true);
+        next_state_after_raise = FSM_STATE_RETURNING_MOVE;
+        break;
+
+    case FSM_STATE_LIFT_LOWERING:
+        if (next_state_after_lower == FSM_STATE_REST_DOWN && is_pos_rest_active()) {
+            platter_control_enable(false);
+            break;
+        }
+        set_tonearm_transport_dc(0, true);
+        start_lift_raising(FSM_STATE_RETURNING_MOVE);
+        break;
+
+    case FSM_STATE_CUED_UP:
+    case FSM_STATE_SEEK_LEADIN:
+    case FSM_STATE_REPEAT_SEEK:
+        set_tonearm_transport_dc(0, true);
+        if (is_lift_up_active()) {
+            set_tonearm_transport_dc(80, false);
+            transition_to(FSM_STATE_RETURNING_MOVE);
+        } else {
+            start_lift_raising(FSM_STATE_RETURNING_MOVE);
+        }
+        break;
+
+    case FSM_STATE_PLAYING:
+    case FSM_STATE_STARTING:
+    case FSM_STATE_FAULT:
+    default:
+        set_tonearm_transport_dc(0, true);
+        start_lift_raising(FSM_STATE_RETURNING_MOVE);
+        break;
+    }
+}
+
+const char* turntable_fsm_get_last_fault_reason(void)
+{
+    return last_fault_reason;
 }
 
 void turntable_fsm_set_leadin_bias_ms(uint32_t bias_ms)

@@ -47,11 +47,33 @@ turntable_state_t turntable_fsm_get_state(void);
 const char* turntable_fsm_get_state_name(turntable_state_t state);
 
 #define DEFAULT_LEADIN_BIAS_MS 200 // Extra inward travel time (ms) after lead-in sensor triggers
+#define VIRTUAL_JOG_PULSE_MS   300 // Duration (ms) of a single virtual Start/Stop jog pulse in CUED_UP
 
 /**
- * Query repeat toggle status.
+ * Query or explicitly set repeat toggle status.
  */
 bool turntable_fsm_is_repeat_enabled(void);
+void turntable_fsm_set_repeat_enabled(bool enabled);
+void turntable_fsm_toggle_repeat(void);
+
+/**
+ * Virtual hardware button helpers (match physical panel behavior including
+ * timed inward/outward jog pulses when pressed in FSM_STATE_CUED_UP).
+ */
+void turntable_fsm_virtual_start(void);
+void turntable_fsm_virtual_stop(void);
+
+/**
+ * Unconditional safe full stop from any state (including CUED_UP):
+ * halts transport, raises arm if needed, returns to rest post, stops platter,
+ * and lowers arm onto rest.
+ */
+void turntable_fsm_panic_stop(void);
+
+/**
+ * Get the last fault reason string ("None" when not in fault).
+ */
+const char* turntable_fsm_get_last_fault_reason(void);
 
 /**
  * Set or get the post-lead-in inward travel bias time in milliseconds.

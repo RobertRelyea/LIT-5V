@@ -8,6 +8,7 @@
 
 #if defined(LIT5V_ENABLE_OTA) && !PICO_RP2040
 
+#include "net_secrets.h"
 #include "pico/bootrom.h"
 #include "boot/picobin.h"
 #include "boot/picoboot.h"

@@ -9,9 +9,16 @@
 #define MEM_LIBC_MALLOC             0
 #define MEM_ALIGNMENT               4
 #define MEM_SIZE                    16384
+#define MEMP_NUM_TCP_PCB            10
 #define MEMP_NUM_TCP_SEG            32
 #define MEMP_NUM_ARP_QUEUE          10
+#define MEMP_NUM_SYS_TIMEOUT        (LWIP_NUM_SYS_TIMEOUT_INTERNAL + 8)
 #define PBUF_POOL_SIZE              24
+
+// lwIP MQTT client sizing (Home Assistant discovery JSON payloads are ~350-550 bytes)
+#define MQTT_OUTPUT_RINGBUF_SIZE    2048
+#define MQTT_VAR_HEADER_BUFFER_LEN  128
+#define MQTT_REQ_MAX_IN_FLIGHT      8
 
 #define LWIP_ARP                    1
 #define LWIP_ETHERNET               1

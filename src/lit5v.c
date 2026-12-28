@@ -19,7 +19,12 @@
 #include "turntable_fsm.h"
 #include "ota_updater.h"
 #include "wireless_serial.h"
+#include "ha_mqtt.h"
 #include <stdio.h>
+
+#ifndef LIT5V_ALLOW_NETWORK_OTA
+#define LIT5V_ALLOW_NETWORK_OTA 1
+#endif
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -60,16 +65,18 @@ static void print_help(void)
     console_printf("  b <ms>      : Set lead-in inward bias time in ms (default: 200)\n");
     console_printf("  kp <val>    : Set platter PI proportional gain (default: 0.055)\n");
     console_printf("  ki <val>    : Set platter PI integral gain (default: 0.060)\n");
-    console_printf("  kph <val>   : Set platter Quartz-PLL phase gain (default: 12.0)\n");
+    console_printf("  kph <val>   : Set platter Quartz-PLL phase gain (default: 0.0)\n");
     console_printf("  z           : Manually re-zero tonearm tracking sensor offset\n");
     console_printf("  s           : Toggle target speed (33 1/3 vs 45 RPM)\n");
     console_printf("  d <pct>     : Set manual open-loop duty cycle (e.g. 'd 40')\n");
     console_printf("  cl          : Resume closed-loop PI speed control\n");
     console_printf("  m           : Toggle platter motor on/off directly\n");
-    console_printf("  net         : Show wireless network status and IP address\n");
+    console_printf("  net         : Show wireless network, IP, and Home Assistant MQTT status\n");
     console_printf("  diag        : Show live FSM state, limit switches, photodiodes, buttons & AS5600\n");
     console_printf("  ver         : Show current firmware version and build date\n");
+#if LIT5V_ALLOW_NETWORK_OTA
     console_printf("  ota         : Enter Wi-Fi Over-The-Air (OTA) firmware update mode\n");
+#endif
     console_printf("  ? or help   : Show this help menu\n");
     console_printf("------------------------------------\n\n");
 }
@@ -107,6 +114,10 @@ static void handle_serial_char(int c)
                                wireless_serial_is_wifi_connected() ? "CONNECTED" : "CONNECTING...",
                                wireless_serial_get_ip(),
                                WIRELESS_SERIAL_PORT);
+                console_printf("[MQTT]  Status: %s | Broker: %s | LastErr: %s\n",
+                               ha_mqtt_get_status_str(),
+                               ha_mqtt_get_broker(),
+                               ha_mqtt_get_last_error());
             } else if (strcmp(line_buf, "diag") == 0 || strcmp(line_buf, "status") == 0) {
                 bool mag_det = false, mag_weak = false, mag_strong = false;
                 bool as_ok = as5600_check_magnet(&mag_det, &mag_weak, &mag_strong);
@@ -163,8 +174,13 @@ static void handle_serial_char(int c)
                                LIT5V_FIRMWARE_VERSION, __DATE__, __TIME__);
 #endif
             } else if (strcmp(line_buf, "ota") == 0) {
+#if LIT5V_ALLOW_NETWORK_OTA
                 console_printf("[OTA] Entering OTA Update Mode...\n");
                 ota_request_server();
+#else
+                console_printf("[OTA] Remote network OTA trigger is disabled in this build.\n");
+                console_printf("[OTA] Use physical STOP + REPEAT while at REST_DOWN to enter OTA mode.\n");
+#endif
             } else if (strncmp(line_buf, "r ", 2) == 0) {
                 float r = (float)atof(&line_buf[2]);
                 if (r > 0.1f) platter_control_set_reduction_ratio(r);
@@ -216,6 +232,58 @@ static volatile bool core1_stop_requested = false;
 static volatile bool core1_stopped = false;
 static volatile int  core0_save_result = 0; // 0=idle, 1=ok, -1=err
 
+static void publish_ha_snapshot(void)
+{
+    ha_telemetry_snapshot_t snap;
+    snap.state           = turntable_fsm_get_state();
+    snap.target_speed    = platter_control_get_speed();
+    snap.repeat_enabled  = turntable_fsm_is_repeat_enabled();
+    snap.platter_enabled = platter_control_is_enabled();
+    snap.platter_rpm     = platter_control_get_platter_measured_rpm();
+    snap.reduction_ratio = platter_control_get_reduction_ratio();
+    snprintf(snap.fault_reason, sizeof(snap.fault_reason), "%s",
+             turntable_fsm_get_last_fault_reason());
+    ha_mqtt_update_snapshot(&snap);
+}
+
+static void dispatch_ha_command(const ha_cmd_t *cmd)
+{
+    switch (cmd->type) {
+    case HA_CMD_BTN_START:
+        turntable_fsm_virtual_start();
+        break;
+    case HA_CMD_BTN_STOP:
+        turntable_fsm_virtual_stop();
+        break;
+    case HA_CMD_BTN_CUE:
+        turntable_fsm_handle_event(EVT_BTN_CUE_PRESS);
+        break;
+    case HA_CMD_BTN_SPEED:
+        turntable_fsm_handle_event(EVT_SPEED_TOGGLE);
+        break;
+    case HA_CMD_BTN_REPEAT:
+        turntable_fsm_toggle_repeat();
+        break;
+    case HA_CMD_PANIC_STOP:
+        turntable_fsm_panic_stop();
+        break;
+    case HA_CMD_SET_SPEED:
+        platter_control_set_speed((tt_speed_t)cmd->arg_int);
+        break;
+    case HA_CMD_SET_REPEAT:
+        turntable_fsm_set_repeat_enabled(cmd->arg_int != 0);
+        break;
+    case HA_CMD_SET_RATIO:
+        platter_control_set_reduction_ratio(cmd->arg_float);
+        break;
+    case HA_CMD_SAVE_RATIO:
+        platter_control_request_save_ratio();
+        break;
+    default:
+        break;
+    }
+}
+
 /**
  * Core 1: Dedicated Real-Time Turntable Engine
  * Runs completely isolated from Wi-Fi interrupts and USB CDC polling.
@@ -237,16 +305,22 @@ static void core1_turntable_main(void)
     // Initialize finite state machine
     turntable_fsm_init();
 
+    // Seed initial Home Assistant telemetry snapshot
+    publish_ha_snapshot();
+
     print_help();
     console_printf("System initialized. Ready for playback.\n\n");
 
     uint32_t control_timer_ms = 0;
     uint32_t telemetry_timer_ms = 0;
+    uint32_t ha_snap_timer_ms = 0;
+    turntable_state_t last_ha_state = turntable_fsm_get_state();
     absolute_time_t next_wake = get_absolute_time();
 
     while (1) {
         if (core1_stop_requested) {
             set_turntable_dc(0);
+            set_strobe_led_enabled(false);
             set_tonearm_transport_dc(0, true);
             set_tonearm_lift_dc(0, true);
             irq_set_enabled(IO_IRQ_BANK0, false);
@@ -284,14 +358,30 @@ static void core1_turntable_main(void)
                 }
             }
 
-            // 2. Drain all pending button & sensor interrupt events
+            // 2. Drain all pending button, sensor, and Home Assistant MQTT commands
             tt_event_t event;
             while (button_events_pop(&event)) {
                 turntable_fsm_handle_event(event);
             }
 
+            ha_cmd_t ha_cmd;
+            bool ha_cmd_handled = false;
+            while (ha_mqtt_pop_command(&ha_cmd)) {
+                dispatch_ha_command(&ha_cmd);
+                ha_cmd_handled = true;
+            }
+
             // 3. Step the non-blocking state machine
             turntable_fsm_tick(LOOP_PERIOD_MS);
+
+            // 3b. Refresh lockless Home Assistant telemetry snapshot (50 ms or on change)
+            ha_snap_timer_ms += LOOP_PERIOD_MS;
+            turntable_state_t cur_ha_state = turntable_fsm_get_state();
+            if (ha_cmd_handled || cur_ha_state != last_ha_state || ha_snap_timer_ms >= 50) {
+                ha_snap_timer_ms = 0;
+                last_ha_state = cur_ha_state;
+                publish_ha_snapshot();
+            }
 
             // 4. Periodic telemetry reporting (every 500 ms)
             telemetry_timer_ms += LOOP_PERIOD_MS;
@@ -342,18 +432,21 @@ int main()
     ota_confirm_boot_image();
 
 #if defined(LIT5V_ENABLE_OTA) && !PICO_RP2040
-    // 0. Initialize inter-core SPSC rings before launching Core 1
+    // 0. Initialize inter-core SPSC rings & HA IPC before launching Core 1
     wireless_serial_init_rings();
+    ha_mqtt_init_ipc();
 
     // 1. Launch Core 1: dedicated hard real-time turntable engine & 500 Hz motor loop
     multicore_launch_core1(core1_turntable_main);
 
-    // 2. Initialize Wi-Fi and Wireless CLI on Core 0 (Pico SDK requirement)
+    // 2. Initialize Wi-Fi, Wireless CLI, and Home Assistant MQTT on Core 0 (Pico SDK requirement)
     wireless_serial_init();
+    ha_mqtt_init();
 
-    // 3. Core 0 Main Loop: Wi-Fi management, lwIP network polling, USB CDC & wireless serial bridging
+    // 3. Core 0 Main Loop: Wi-Fi management, lwIP network polling, MQTT, USB CDC & wireless serial
     while (1) {
         wireless_serial_poll();
+        ha_mqtt_poll();
 
         if (platter_control_consume_save_request()) {
             bool ok = platter_control_save_ratio();
@@ -362,6 +455,7 @@ int main()
 
         if (ota_is_requested()) {
             printf("[OTA] Entering OTA Update Mode. Stopping Core 1 and motors...\n");
+            ha_mqtt_disconnect();
 
             // Cooperatively park Core 1 so it holds no SDK spinlocks before reset
             core1_stopped = false;
@@ -382,8 +476,9 @@ int main()
 
             ota_run_server();
 
-            // If OTA aborted, relaunch Core 1
+            // If OTA aborted, relaunch Core 1 and resume MQTT
             multicore_launch_core1(core1_turntable_main);
+            ha_mqtt_resume();
         }
 
         sleep_ms(2);
