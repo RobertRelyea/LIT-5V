@@ -1,325 +1,553 @@
 /**
- * Main for LIT-5V
+ * Main application for LIT-5V turntable revitalization.
+ * Controls tonearm positioning, tracking, and closed-loop platter speed.
+ * Includes interactive serial console for live gear ratio tuning and calibration.
+ *
+ * RP2350 Dual-Core Architecture (Pico 2 W):
+ *   Core 0: USB CDC stdio, CYW43 Wi-Fi management, lwIP raw TCP server (port 4243),
+ *           and Over-The-Air firmware updater server (port 4242).
+ *   Core 1: Dedicated hard real-time turntable engine: 500 Hz closed-loop PI platter motor,
+ *           optical sensor sampling, and button interrupt FSM.
+ *   Inter-Core Comm: Lockless Single-Producer Single-Consumer (SPSC) ring buffers.
  */
 
-#include <stdio.h>
 #include "pico/stdlib.h"
-
 #include "lit5v_gpio.h"
+#include "button_events.h"
+#include "as5600.h"
+#include "platter_control.h"
+#include "turntable_fsm.h"
+#include "ota_updater.h"
+#include "wireless_serial.h"
+#include "ha_mqtt.h"
+#include <stdio.h>
 
-// TODO: Handle these state variables in a better way, probably some encapsulating class
-// Tonearm positioning
-bool pos_rest_pin_high = false;
-bool pos_leadin_pin_high = false;
-bool pos_stop_pin_high = false;
+#ifndef LIT5V_ALLOW_NETWORK_OTA
+#define LIT5V_ALLOW_NETWORK_OTA 1
+#endif
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
 
-// Cue/lift
-bool up_pin_high = false;
-bool down_pin_high = false;
+#if defined(LIT5V_ENABLE_OTA) && !PICO_RP2040
+#include "pico/multicore.h"
+#include "pico/bootrom.h"
+#endif
 
-// Control buttons
-bool ctrl_cue_pin_high = false;
-bool ctrl_start_pin_high = false;
-bool ctrl_stop_pin_high = false;
-bool ctrl_repeat_pin_high = false;
+#define FAST_SAMPLE_MS 2  // 500 Hz encoder sampling (up to 15,000 RPM unaliased)
+#define LOOP_PERIOD_MS 10 // 100 Hz control & FSM loop
 
-bool ctrl_repeat_bool = false;
-
-typedef enum
+static void console_printf(const char *format, ...)
 {
-    rest_down=0, // At the resting position, tonearm down
-    rest_up,     // At the resting position, tonearm up
-    seek_leadin, // Moving lifted tonearm to leadin position
-    over_leadin, // Tonearm over leadin position
-    playing,     // Tonearm down at/after leadin position
-    manual_seek, // Tonearm up between leadin and end positions
-    end,         // Tonearm up at end position
-    seek_repeat, // Tonearm moving back to leadin position
-    seek_rest,   // Tonearm moving back to rest position
-    unknown
-} tt_states;
+    char buf[256];
+    va_list args;
+    va_start(args, format);
+    int len = vsnprintf(buf, sizeof(buf), format, args);
+    va_end(args);
 
+    if (len <= 0) return;
 
-// Todo: Debounce these inputs somehow, also make less gross
-void gpio_callback(uint gpio, uint32_t events)
+#if defined(LIT5V_ENABLE_OTA) && !PICO_RP2040
+    wireless_serial_write(buf, (size_t)len);
+#else
+    printf("%s", buf);
+#endif
+}
+
+static void print_help(void)
 {
-    switch(gpio)
-    {
-    case POS_REST_PIN:
-        pos_rest_pin_high = gpio_get(POS_REST_PIN);
-        break;
-    case POS_LEADIN_PIN:
-        pos_leadin_pin_high = gpio_get(POS_LEADIN_PIN);
-        break;
-    case POS_STOP_PIN:
-        pos_stop_pin_high = gpio_get(POS_STOP_PIN);
-        break;
-    case LIFT_UP_PIN:
-        up_pin_high = gpio_get(LIFT_UP_PIN);
-        break;
-    case LIFT_DOWN_PIN:
-        down_pin_high = gpio_get(LIFT_DOWN_PIN);
-        break;
-    case CTRL_CUE_PIN:
-        ctrl_cue_pin_high = gpio_get(CTRL_CUE_PIN);
-        break;
-    case CTRL_START_PIN:
-        ctrl_start_pin_high = gpio_get(CTRL_START_PIN);
-        break;
-    case CTRL_STOP_PIN:
-        ctrl_stop_pin_high = gpio_get(CTRL_STOP_PIN);
-        break;
-    case CTRL_REPEAT_PIN:
-        ctrl_repeat_pin_high = gpio_get(CTRL_REPEAT_PIN);
-        if (ctrl_repeat_pin_high)
-        {
-            ctrl_repeat_bool = !ctrl_repeat_bool;
-            printf("Repeat: %d\n", ctrl_repeat_bool);
+    console_printf("\n--- LIT-5V Live Tuning Commands ---\n");
+    console_printf("  + / -       : Nudge reduction ratio by +/- 0.1\n");
+    console_printf("  } / {       : Nudge reduction ratio by +/- 0.01\n");
+    console_printf("  r <value>   : Set reduction ratio directly (e.g. 'r 41.16')\n");
+    console_printf("  cal <rpm>   : Calibrate ratio using observed platter RPM (e.g. 'cal 31.8')\n");
+    console_printf("  save        : Save current reduction ratio to persistent flash\n");
+    console_printf("  b <ms>      : Set lead-in inward bias time in ms (default: 200)\n");
+    console_printf("  kp <val>    : Set platter PI proportional gain (default: 0.055)\n");
+    console_printf("  ki <val>    : Set platter PI integral gain (default: 0.060)\n");
+    console_printf("  kph <val>   : Set platter Quartz-PLL phase gain (default: 0.0)\n");
+    console_printf("  z           : Manually re-zero tonearm tracking sensor offset\n");
+    console_printf("  s           : Toggle target speed (33 1/3 vs 45 RPM)\n");
+    console_printf("  d <pct>     : Set manual open-loop duty cycle (e.g. 'd 40')\n");
+    console_printf("  cl          : Resume closed-loop PI speed control\n");
+    console_printf("  m           : Toggle platter motor on/off directly\n");
+    console_printf("  net         : Show wireless network, IP, and Home Assistant MQTT status\n");
+    console_printf("  diag        : Show live FSM state, limit switches, photodiodes, buttons & AS5600\n");
+    console_printf("  ver         : Show current firmware version and build date\n");
+#if LIT5V_ALLOW_NETWORK_OTA
+    console_printf("  ota         : Enter Wi-Fi Over-The-Air (OTA) firmware update mode\n");
+#endif
+    console_printf("  ? or help   : Show this help menu\n");
+    console_printf("------------------------------------\n\n");
+}
+
+static void handle_serial_char(int c)
+{
+    static char line_buf[64];
+    static size_t buf_pos = 0;
+
+    if (c == '\r' || c == '\n') {
+        if (buf_pos > 0) {
+            line_buf[buf_pos] = '\0';
+
+            // Process line command
+            if (strcmp(line_buf, "help") == 0 || strcmp(line_buf, "?") == 0) {
+                print_help();
+            } else if (strcmp(line_buf, "save") == 0) {
+#if defined(LIT5V_ENABLE_OTA) && !PICO_RP2040
+                platter_control_request_save_ratio();
+#else
+                platter_control_save_ratio();
+#endif
+            } else if (strcmp(line_buf, "z") == 0) {
+                turntable_fsm_zero_tracking();
+                console_printf("[FSM] Tonearm tracking zero recalibrated.\n");
+            } else if (strcmp(line_buf, "s") == 0) {
+                platter_control_toggle_speed();
+            } else if (strcmp(line_buf, "m") == 0) {
+                platter_control_enable(!platter_control_is_enabled());
+            } else if (strcmp(line_buf, "cl") == 0) {
+                platter_control_set_closed_loop(true);
+                console_printf("[Platter] Closed-loop PI speed control resumed.\n");
+            } else if (strcmp(line_buf, "net") == 0) {
+                console_printf("[Wi-Fi] Status: %s | IP: %s | Port: %d\n",
+                               wireless_serial_is_wifi_connected() ? "CONNECTED" : "CONNECTING...",
+                               wireless_serial_get_ip(),
+                               WIRELESS_SERIAL_PORT);
+                console_printf("[MQTT]  Status: %s | Broker: %s | LastErr: %s\n",
+                               ha_mqtt_get_status_str(),
+                               ha_mqtt_get_broker(),
+                               ha_mqtt_get_last_error());
+            } else if (strcmp(line_buf, "diag") == 0 || strcmp(line_buf, "status") == 0) {
+                bool mag_det = false, mag_weak = false, mag_strong = false;
+                bool as_ok = as5600_check_magnet(&mag_det, &mag_weak, &mag_strong);
+                console_printf("[Diag] State: %s | Repeat: %d | PlatterEn: %d | DC: %.1f%% | Platter: %.1f/%.1f RPM\n",
+                               turntable_fsm_get_state_name(turntable_fsm_get_state()),
+                               turntable_fsm_is_repeat_enabled() ? 1 : 0,
+                               platter_control_is_enabled() ? 1 : 0,
+                               platter_control_get_duty_cycle(),
+                               platter_control_get_platter_target_rpm(),
+                               platter_control_get_platter_measured_rpm());
+                console_printf("[Diag] Sensors: REST=%d LEADIN=%d STOP_OPT=%d LIFT_UP=%d LIFT_DOWN=%d\n",
+                               is_pos_rest_active() ? 1 : 0,
+                               is_pos_leadin_active() ? 1 : 0,
+                               is_pos_stop_active() ? 1 : 0,
+                               is_lift_up_active() ? 1 : 0,
+                               is_lift_down_active() ? 1 : 0);
+                console_printf("[Diag] Buttons(deb): START=%d STOP=%d CUE=%d SPEED=%d REPEAT=%d | Raw: START=%d STOP=%d CUE=%d SPEED=%d REPEAT=%d\n",
+                               is_start_button_down() ? 1 : 0,
+                               is_stop_button_down() ? 1 : 0,
+                               is_cue_button_down() ? 1 : 0,
+                               is_speed_button_down() ? 1 : 0,
+                               is_repeat_button_down() ? 1 : 0,
+                               get_raw_start_button() ? 1 : 0,
+                               get_raw_stop_button() ? 1 : 0,
+                               get_raw_cue_button() ? 1 : 0,
+                               get_raw_speed_button() ? 1 : 0,
+                               get_raw_repeat_button() ? 1 : 0);
+                uint16_t trk_in = get_tracking_in_adc();
+                uint16_t trk_out = get_tracking_out_adc();
+                int32_t trk_diff = (int32_t)trk_in - (int32_t)trk_out;
+                int32_t trk_zero = turntable_fsm_get_tracking_offset();
+                console_printf("[Diag] Tracking: In=%u Out=%u Diff=%ld Err=%ld Zero=%ld | AS5600: %s (angle=%u mag=%d weak=%d strong=%d)\n",
+                               (unsigned)trk_in,
+                               (unsigned)trk_out,
+                               (long)trk_diff,
+                               (long)(trk_diff - trk_zero),
+                               (long)trk_zero,
+                               as_ok ? "OK" : "NO_RESP",
+                               (unsigned)as5600_get_last_angle(),
+                               mag_det ? 1 : 0,
+                               mag_weak ? 1 : 0,
+                               mag_strong ? 1 : 0);
+            } else if (strcmp(line_buf, "ver") == 0 || strcmp(line_buf, "version") == 0) {
+#if LIT5V_ENABLE_OTA
+                boot_info_t binfo;
+                int part = -1;
+                if (rom_get_boot_info(&binfo)) {
+                    part = binfo.partition;
+                }
+                console_printf("[System] LIT-5V Firmware Version: %s (Partition #%d, Built: %s %s)\n",
+                               LIT5V_FIRMWARE_VERSION, part, __DATE__, __TIME__);
+#else
+                console_printf("[System] LIT-5V Firmware Version: %s (Built: %s %s)\n",
+                               LIT5V_FIRMWARE_VERSION, __DATE__, __TIME__);
+#endif
+            } else if (strcmp(line_buf, "ota") == 0) {
+#if LIT5V_ALLOW_NETWORK_OTA
+                console_printf("[OTA] Entering OTA Update Mode...\n");
+                ota_request_server();
+#else
+                console_printf("[OTA] Remote network OTA trigger is disabled in this build.\n");
+                console_printf("[OTA] Use physical STOP + REPEAT while at REST_DOWN to enter OTA mode.\n");
+#endif
+            } else if (strncmp(line_buf, "r ", 2) == 0) {
+                float r = (float)atof(&line_buf[2]);
+                if (r > 0.1f) platter_control_set_reduction_ratio(r);
+            } else if (strncmp(line_buf, "cal ", 4) == 0) {
+                float observed = (float)atof(&line_buf[4]);
+                platter_control_calibrate_ratio(observed);
+            } else if (strncmp(line_buf, "d ", 2) == 0) {
+                float d = (float)atof(&line_buf[2]);
+                platter_control_set_manual_duty(d);
+            } else if (strncmp(line_buf, "b ", 2) == 0) {
+                int b = atoi(&line_buf[2]);
+                if (b >= 0) turntable_fsm_set_leadin_bias_ms((uint32_t)b);
+            } else if (strncmp(line_buf, "kp ", 3) == 0) {
+                float kp = (float)atof(&line_buf[3]);
+                platter_control_set_pi_gains(kp, -1.0f);
+            } else if (strncmp(line_buf, "ki ", 3) == 0) {
+                float ki = (float)atof(&line_buf[3]);
+                platter_control_set_pi_gains(-1.0f, ki);
+            } else if (strncmp(line_buf, "kph ", 4) == 0) {
+                float kph = (float)atof(&line_buf[4]);
+                platter_control_set_phase_gain(kph);
+            } else {
+                console_printf("Unknown command: '%s'. Type '?' for help.\n", line_buf);
+            }
+            buf_pos = 0;
         }
-        break;
+    } else if (buf_pos == 0 && (c == '+' || c == '-' || c == '}' || c == '{')) {
+        // Immediate single-key nudges
+        float cur_r = platter_control_get_reduction_ratio();
+        if (c == '+') cur_r += 0.10f;
+        else if (c == '-') cur_r -= 0.10f;
+        else if (c == '}') cur_r += 0.01f;
+        else if (c == '{') cur_r -= 0.01f;
+        platter_control_set_reduction_ratio(cur_r);
+        console_printf("[Platter] Ratio: %.4f:1 (Motor: %.1f RPM)\n",
+                       cur_r, platter_control_get_motor_target_rpm());
+    } else if (buf_pos == 0 && (c == '?' || c == 'h')) {
+        print_help();
+    } else if (c == 0x08 || c == 0x7F) { // Backspace
+        if (buf_pos > 0) buf_pos--;
+    } else if (c >= 0x20 && c <= 0x7E && buf_pos < sizeof(line_buf) - 1) {
+        line_buf[buf_pos++] = (char)c;
     }
 }
 
-// Lowers the tonearm
-void lower_tonearm()
+#if defined(LIT5V_ENABLE_OTA) && !PICO_RP2040
+
+static volatile bool core1_stop_requested = false;
+static volatile bool core1_stopped = false;
+static volatile int  core0_save_result = 0; // 0=idle, 1=ok, -1=err
+
+static void publish_ha_snapshot(void)
 {
-    set_tonearm_lift_dc(65, false);
-    while(!down_pin_high){tight_loop_contents();}
-    set_tonearm_lift_dc(0, true);
+    ha_telemetry_snapshot_t snap;
+    snap.state           = turntable_fsm_get_state();
+    snap.target_speed    = platter_control_get_speed();
+    snap.repeat_enabled  = turntable_fsm_is_repeat_enabled();
+    snap.platter_enabled = platter_control_is_enabled();
+    snap.platter_rpm     = platter_control_get_platter_measured_rpm();
+    snap.reduction_ratio = platter_control_get_reduction_ratio();
+    snprintf(snap.fault_reason, sizeof(snap.fault_reason), "%s",
+             turntable_fsm_get_last_fault_reason());
+    ha_mqtt_update_snapshot(&snap);
 }
 
-// Raises the tonearm
-void raise_tonearm()
+static void dispatch_ha_command(const ha_cmd_t *cmd)
 {
-    set_tonearm_lift_dc(80, true);
-    while(!up_pin_high){tight_loop_contents();}
-    set_tonearm_lift_dc(0, true);
-}
-
-tt_states get_initial_state()
-{
-    // Possible starting states:
-    //    rest_down
-    //    rest_up
-    //    over_leadin
-    //    playing
-    //    manual_seek
-    //    end
-}
-
-// Moves the tonearm from any position safely back to the rest
-tt_states rest_tonearm(tt_states current_state)
-{
-    switch(current_state)
-    {
-        // Handle cases where tonearm is over the record
+    switch (cmd->type) {
+    case HA_CMD_BTN_START:
+        turntable_fsm_virtual_start();
+        break;
+    case HA_CMD_BTN_STOP:
+        turntable_fsm_virtual_stop();
+        break;
+    case HA_CMD_BTN_CUE:
+        turntable_fsm_handle_event(EVT_BTN_CUE_PRESS);
+        break;
+    case HA_CMD_BTN_SPEED:
+        turntable_fsm_handle_event(EVT_SPEED_TOGGLE);
+        break;
+    case HA_CMD_BTN_REPEAT:
+        turntable_fsm_toggle_repeat();
+        break;
+    case HA_CMD_PANIC_STOP:
+        turntable_fsm_panic_stop();
+        break;
+    case HA_CMD_SET_SPEED:
+        platter_control_set_speed((tt_speed_t)cmd->arg_int);
+        break;
+    case HA_CMD_SET_REPEAT:
+        turntable_fsm_set_repeat_enabled(cmd->arg_int != 0);
+        break;
+    case HA_CMD_SET_RATIO:
+        platter_control_set_reduction_ratio(cmd->arg_float);
+        break;
+    case HA_CMD_SAVE_RATIO:
+        platter_control_request_save_ratio();
+        break;
     default:
-    case unknown:
-    case over_leadin:
-    case playing:
-    case manual_seek:
-    case end:
-        // Raise tonearm if down
-        raise_tonearm();
-        // Transport tonearm to rest position
-        while(!pos_rest_pin_high)
-        {
-            set_tonearm_transport_dc(80, false);
-            tight_loop_contents();
+        break;
+    }
+}
+
+/**
+ * Core 1: Dedicated Real-Time Turntable Engine
+ * Runs completely isolated from Wi-Fi interrupts and USB CDC polling.
+ */
+static void core1_turntable_main(void)
+{
+    // Enable lockout victim so Core 0 can safely lock out Core 1 during flash operations
+    multicore_lockout_victim_init();
+
+    // Initialize hardware abstraction layer (including optical LEDs)
+    init_all_gpio();
+
+    // Initialize interrupt-driven button handling on Core 1
+    button_events_init();
+
+    // Initialize closed-loop platter speed control (default: 33 1/3 RPM)
+    platter_control_init();
+
+    // Initialize finite state machine
+    turntable_fsm_init();
+
+    // Seed initial Home Assistant telemetry snapshot
+    publish_ha_snapshot();
+
+    print_help();
+    console_printf("System initialized. Ready for playback.\n\n");
+
+    uint32_t control_timer_ms = 0;
+    uint32_t telemetry_timer_ms = 0;
+    uint32_t ha_snap_timer_ms = 0;
+    turntable_state_t last_ha_state = turntable_fsm_get_state();
+    absolute_time_t next_wake = get_absolute_time();
+
+    while (1) {
+        if (core1_stop_requested) {
+            set_turntable_dc(0);
+            set_strobe_led_enabled(false);
+            set_tonearm_transport_dc(0, true);
+            set_tonearm_lift_dc(0, true);
+            irq_set_enabled(IO_IRQ_BANK0, false);
+            __dmb();
+            core1_stopped = true;
+            while (1) {
+                tight_loop_contents();
+            }
         }
-        // Stop tonearm transport
-        set_tonearm_transport_dc(0, true);
-    case rest_up:
-        // Lower tonearm onto rest
-        lower_tonearm();
+
+        // 0. High-rate 500 Hz (2 ms) encoder unwrap + closed-loop platter PI tick + debounced buttons
+        platter_control_tick(FAST_SAMPLE_MS);
+        button_events_poll(FAST_SAMPLE_MS);
+
+        control_timer_ms += FAST_SAMPLE_MS;
+        if (control_timer_ms >= LOOP_PERIOD_MS) {
+            control_timer_ms = 0;
+
+            // 1. Process non-blocking live serial tuning commands (drains from SPSC rx_ring)
+            int c = wireless_serial_getchar();
+            while (c != -1) {
+                handle_serial_char(c);
+                c = wireless_serial_getchar();
+            }
+
+            if (core0_save_result != 0) {
+                int res = core0_save_result;
+                core0_save_result = 0;
+                if (res > 0) {
+                    console_printf("[FLASH] Saved reduction ratio %.4f:1 to persistent flash (Motor Target @ 33 1/3: %.1f RPM)\n",
+                                   platter_control_get_reduction_ratio(),
+                                   33.3333f * platter_control_get_reduction_ratio());
+                } else {
+                    console_printf("[FLASH] ERROR: Failed to verify saved reduction ratio in flash!\n");
+                }
+            }
+
+            // 2. Drain all pending button, sensor, and Home Assistant MQTT commands
+            tt_event_t event;
+            while (button_events_pop(&event)) {
+                turntable_fsm_handle_event(event);
+            }
+
+            ha_cmd_t ha_cmd;
+            bool ha_cmd_handled = false;
+            while (ha_mqtt_pop_command(&ha_cmd)) {
+                dispatch_ha_command(&ha_cmd);
+                ha_cmd_handled = true;
+            }
+
+            // 3. Step the non-blocking state machine
+            turntable_fsm_tick(LOOP_PERIOD_MS);
+
+            // 3b. Refresh lockless Home Assistant telemetry snapshot (50 ms or on change)
+            ha_snap_timer_ms += LOOP_PERIOD_MS;
+            turntable_state_t cur_ha_state = turntable_fsm_get_state();
+            if (ha_cmd_handled || cur_ha_state != last_ha_state || ha_snap_timer_ms >= 50) {
+                ha_snap_timer_ms = 0;
+                last_ha_state = cur_ha_state;
+                publish_ha_snapshot();
+            }
+
+            // 4. Periodic telemetry reporting (every 500 ms)
+            telemetry_timer_ms += LOOP_PERIOD_MS;
+            if (telemetry_timer_ms >= 500) {
+                telemetry_timer_ms = 0;
+
+                turntable_state_t st = turntable_fsm_get_state();
+                if (st == FSM_STATE_PLAYING || st == FSM_STATE_CUED_UP || platter_control_is_enabled()) {
+                    uint16_t trk_in = get_tracking_in_adc();
+                    uint16_t trk_out = get_tracking_out_adc();
+                    int32_t trk_zero = turntable_fsm_get_tracking_offset();
+                    int32_t trk_err = ((int32_t)trk_in - (int32_t)trk_out) - trk_zero;
+                    console_printf("[Status] %-13s | Platter: %4.1f/%4.1f RPM | Motor: %5.1f/%5.1f RPM | Ratio: %5.2f | DC: %4.1f%% | Ph:%+5.1fd | TrkErr: %ld (In:%u Out:%u Zero:%ld)\n",
+                                   turntable_fsm_get_state_name(st),
+                                   platter_control_get_platter_target_rpm(),
+                                   platter_control_get_platter_measured_rpm(),
+                                   platter_control_get_motor_target_rpm(),
+                                   platter_control_get_motor_measured_rpm(),
+                                   platter_control_get_reduction_ratio(),
+                                   platter_control_get_duty_cycle(),
+                                   platter_control_get_phase_error_deg(),
+                                   (long)trk_err,
+                                   (unsigned)trk_in,
+                                   (unsigned)trk_out,
+                                   (long)trk_zero);
+                }
+            }
+        }
+
+        next_wake = delayed_by_us(next_wake, FAST_SAMPLE_MS * 1000);
+        sleep_until(next_wake);
     }
-    return rest_down;
 }
 
-tt_states tonearm_to_leadin(tt_states current_state)
+#endif // LIT5V_ENABLE_OTA && !PICO_RP2040
+
+int main()
 {
-    raise_tonearm();
-
-    // If we are already in the leadin section, move towards rest until we are out of it
-    while(pos_leadin_pin_high)
-    {
-        set_tonearm_transport_dc(80, false);
-        tight_loop_contents();
-    }
-
-    // Move to the start of the leadin section
-    while(!pos_leadin_pin_high)
-    {
-        set_tonearm_transport_dc(80, true);
-        tight_loop_contents();
-    }
-    set_tonearm_transport_dc(0, true);
-    // Yeah state stuff needs to be handled in a much more reactive way
-    // but I just wanna listen to music right now.
-    return over_leadin;
-}
-
-int32_t get_tracking_error()
-{
-    adc_select_input(TRACK_IN_ADC);
-    int32_t track_in_val = (int32_t)adc_read();
-    adc_select_input(TRACK_OUT_ADC);
-    int32_t track_out_val = (int32_t)adc_read();
-
-    int32_t tracking_error = track_in_val - track_out_val;
-
-    return tracking_error;
-}
-
-int main() {
     stdio_init_all();
-    printf("Initializing GPIO\n");
+    sleep_ms(500); // Allow USB serial to connect
 
-    // Initialize GPIO interrupt callback
-    gpio_set_irq_callback(&gpio_callback);
-    irq_set_enabled(IO_IRQ_BANK0, true);
+    printf("\n=========================================\n");
+    printf("  Mitsubishi LT-5V Turntable Controller  \n");
+    printf("  Firmware Version: %s                   \n", LIT5V_FIRMWARE_VERSION);
+    printf("=========================================\n");
 
-    printf("IRQ Initialized\n");
+    // Confirm boot image to RP2350 bootrom if booted via A/B OTA update
+    ota_confirm_boot_image();
 
-    // Initialize all LIT-5V gpio
-    init_tonearm_transport_gpio(&pos_rest_pin_high,
-                                &pos_stop_pin_high,
-                                &pos_leadin_pin_high);
+#if defined(LIT5V_ENABLE_OTA) && !PICO_RP2040
+    // 0. Initialize inter-core SPSC rings & HA IPC before launching Core 1
+    wireless_serial_init_rings();
+    ha_mqtt_init_ipc();
 
-    printf("Tonearm Transport Initialized\n");
-    init_tonearm_lift_gpio(&down_pin_high, &up_pin_high);
-    printf("Tonearm Lift Initialized\n");
-    init_tonearm_tracking_gpio();
-    printf("Tonearm Tracking Initialized\n");
-    init_control_gpio(&ctrl_cue_pin_high,
-                      &ctrl_start_pin_high,
-                      &ctrl_stop_pin_high,
-                      &ctrl_repeat_pin_high);
-    printf("Control Initialized\n");
+    // 1. Launch Core 1: dedicated hard real-time turntable engine & 500 Hz motor loop
+    multicore_launch_core1(core1_turntable_main);
 
-    //// Initialize turntable state machine
-    // TODO: Determine initial state from tonearm switches and photodiodes
-    // Set to an unknown state, bring the tonearm to resting position
-    tt_states current_state = unknown;
+    // 2. Initialize Wi-Fi, Wireless CLI, and Home Assistant MQTT on Core 0 (Pico SDK requirement)
+    wireless_serial_init();
+    ha_mqtt_init();
 
-    current_state = rest_tonearm(current_state);
-    printf("Current state: %d\n", current_state);
+    // 3. Core 0 Main Loop: Wi-Fi management, lwIP network polling, MQTT, USB CDC & wireless serial
+    while (1) {
+        wireless_serial_poll();
+        ha_mqtt_poll();
 
-    // TODO: This is a clumsy way to react to control input.
-    // Ideally inputs should generate interrupts with immediate mechanical reaction
-    // Tonearm movements should be handled without any blocking operations
-    while(1)
-    {
-        switch(current_state)
-        {
-        case rest_down:
-            if (ctrl_cue_pin_high)
-            {
-                raise_tonearm();
-                current_state = rest_up;
-            }
-            else if (ctrl_start_pin_high)
-            {
-                current_state = tonearm_to_leadin(current_state);
-                lower_tonearm();
-                current_state = playing;
-            }
-            break;
-
-        case rest_up:
-            if (ctrl_cue_pin_high || ctrl_stop_pin_high)
-            {
-                lower_tonearm();
-                current_state = rest_down;
-            }
-
-            if (ctrl_start_pin_high)
-            {
-                current_state = tonearm_to_leadin(current_state);
-                lower_tonearm();
-                current_state = playing;
-            }
-
-            break;
-
-        case manual_seek:
-            if (ctrl_cue_pin_high)
-            {
-                lower_tonearm();
-                current_state = playing;
-            }
-            if (ctrl_stop_pin_high)
-            {
-                if (!pos_leadin_pin_high)
-                {
-                    current_state = rest_tonearm(current_state);
-                }
-                else
-                {
-                    set_tonearm_transport_dc(60, false);
-                }
-            }
-            else if(ctrl_start_pin_high && !pos_stop_pin_high)
-            {
-                set_tonearm_transport_dc(60, true);
-            }
-            else
-            {
-                set_tonearm_transport_dc(0, true);
-            }
-            break;
-
-        case playing:
-            if (ctrl_cue_pin_high)
-            {
-                set_tonearm_transport_dc(0, true);
-                raise_tonearm();
-                current_state = manual_seek;
-            }
-            else if (pos_stop_pin_high)
-            {
-                set_tonearm_transport_dc(0, true);
-
-                // Go back to the leadin and lower the tonearm if repeat is on
-                if (ctrl_repeat_bool)
-                {
-                    current_state = tonearm_to_leadin(current_state);
-                    lower_tonearm();
-                    current_state = playing;
-                }
-                // Rest otherwise
-                else
-                {
-                    current_state = rest_tonearm(current_state);
-                }
-            }
-            else if (ctrl_stop_pin_high)
-            {
-                current_state = rest_tonearm(current_state);
-            }
-            else
-            {
-                // Tonearm tracking update
-                int32_t tracking_error = get_tracking_error();
-                int32_t scaled_tracking_error = tracking_error / 40;
-
-                int dc = scaled_tracking_error;
-
-                if (dc > 0)
-                {
-                    set_tonearm_transport_dc((dc + 30), true);
-                }
-                else if (dc <= 0)
-                {
-                    set_tonearm_transport_dc(-1 * (dc + 30), false);
-                }
-
-                /* // TODO: Better debug logging, this kills the main loop */
-                /* printf("Tracking error %d\t Scaled %d\n", tracking_error, scaled_tracking_error); */
-                /* printf("Cue : %d\n", ctrl_cue_pin_high); */
-                /* sleep_ms(50); */
-            }
-            break;
+        if (platter_control_consume_save_request()) {
+            bool ok = platter_control_save_ratio();
+            core0_save_result = ok ? 1 : -1;
         }
+
+        if (ota_is_requested()) {
+            printf("[OTA] Entering OTA Update Mode. Stopping Core 1 and motors...\n");
+            ha_mqtt_disconnect();
+
+            // Cooperatively park Core 1 so it holds no SDK spinlocks before reset
+            core1_stopped = false;
+            __dmb();
+            core1_stop_requested = true;
+            for (uint32_t waited = 0; waited < 250 && !core1_stopped; waited++) {
+                wireless_serial_poll();
+                sleep_ms(1);
+            }
+
+            multicore_reset_core1();
+            core1_stop_requested = false;
+            core1_stopped = false;
+
+            set_turntable_dc(0);
+            set_tonearm_transport_dc(0, true);
+            set_tonearm_lift_dc(0, true);
+
+            ota_run_server();
+
+            // If OTA aborted, relaunch Core 1 and resume MQTT
+            multicore_launch_core1(core1_turntable_main);
+            ha_mqtt_resume();
+        }
+
+        sleep_ms(2);
     }
+
+#else // Non-OTA / Single-Core Build (RP2040 / RP2350 non-W)
+    init_all_gpio();
+    button_events_init();
+    platter_control_init();
+    turntable_fsm_init();
+    print_help();
+    printf("System initialized. Ready for playback.\n\n");
+
+    uint32_t control_timer_ms = 0;
+    uint32_t telemetry_timer_ms = 0;
+    absolute_time_t next_wake = get_absolute_time();
+
+    while (1) {
+        platter_control_tick(FAST_SAMPLE_MS);
+        button_events_poll(FAST_SAMPLE_MS);
+
+        control_timer_ms += FAST_SAMPLE_MS;
+        if (control_timer_ms >= LOOP_PERIOD_MS) {
+            control_timer_ms = 0;
+
+            int c = getchar_timeout_us(0);
+            while (c != PICO_ERROR_TIMEOUT) {
+                handle_serial_char(c);
+                c = getchar_timeout_us(0);
+            }
+
+            tt_event_t event;
+            while (button_events_pop(&event)) {
+                turntable_fsm_handle_event(event);
+            }
+
+            turntable_fsm_tick(LOOP_PERIOD_MS);
+
+            telemetry_timer_ms += LOOP_PERIOD_MS;
+            if (telemetry_timer_ms >= 500) {
+                telemetry_timer_ms = 0;
+
+                turntable_state_t st = turntable_fsm_get_state();
+                if (st == FSM_STATE_PLAYING || st == FSM_STATE_CUED_UP || platter_control_is_enabled()) {
+                    uint16_t trk_in = get_tracking_in_adc();
+                    uint16_t trk_out = get_tracking_out_adc();
+                    int32_t trk_zero = turntable_fsm_get_tracking_offset();
+                    int32_t trk_err = ((int32_t)trk_in - (int32_t)trk_out) - trk_zero;
+                    console_printf("[Status] %-13s | Platter: %4.1f/%4.1f RPM | Motor: %5.1f/%5.1f RPM | Ratio: %5.2f | DC: %4.1f%% | Ph:%+5.1fd | TrkErr: %ld (In:%u Out:%u Zero:%ld)\n",
+                                   turntable_fsm_get_state_name(st),
+                                   platter_control_get_platter_target_rpm(),
+                                   platter_control_get_platter_measured_rpm(),
+                                   platter_control_get_motor_target_rpm(),
+                                   platter_control_get_motor_measured_rpm(),
+                                   platter_control_get_reduction_ratio(),
+                                   platter_control_get_duty_cycle(),
+                                   platter_control_get_phase_error_deg(),
+                                   (long)trk_err,
+                                   (unsigned)trk_in,
+                                   (unsigned)trk_out,
+                                   (long)trk_zero);
+                }
+            }
+        }
+
+        next_wake = delayed_by_us(next_wake, FAST_SAMPLE_MS * 1000);
+        sleep_until(next_wake);
+    }
+#endif
+
+    return 0;
 }

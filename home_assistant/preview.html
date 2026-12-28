@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LIT-5V Home Assistant Card Preview</title>
+  <style>
+    :root {
+      --primary-background-color: #f5f6f8;
+      --card-background-color: #ffffff;
+      --secondary-background-color: #f0f2f5;
+      --primary-text-color: #212121;
+      --secondary-text-color: #6b7280;
+      --primary-color: #03a9f4;
+      --text-primary-color: #ffffff;
+      --divider-color: rgba(0, 0, 0, 0.12);
+      --error-color: #db4437;
+      --success-color: #43a047;
+      --warning-color: #fb8c00;
+      --ha-card-border-radius: 12px;
+    }
+
+    body.dark {
+      --primary-background-color: #111317;
+      --card-background-color: #1c1e24;
+      --secondary-background-color: #252830;
+      --primary-text-color: #eceff4;
+      --secondary-text-color: #9aa3b2;
+      --primary-color: #29b6f6;
+      --divider-color: rgba(255, 255, 255, 0.12);
+    }
+
+    body {
+      margin: 0;
+      padding: 24px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--primary-background-color);
+      color: var(--primary-text-color);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 20px;
+    }
+
+    ha-card {
+      display: block;
+      background: var(--card-background-color);
+      border-radius: var(--ha-card-border-radius);
+      border: 1px solid var(--divider-color);
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08);
+    }
+
+    .card-wrap {
+      width: 100%;
+      max-width: 420px;
+    }
+
+    .sim-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      justify-content: center;
+      max-width: 560px;
+    }
+
+    .sim-bar button {
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--divider-color);
+      background: var(--card-background-color);
+      color: var(--primary-text-color);
+      cursor: pointer;
+      font-size: 0.8rem;
+      font-weight: 600;
+    }
+
+    #log {
+      width: 100%;
+      max-width: 420px;
+      background: var(--card-background-color);
+      border: 1px solid var(--divider-color);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-family: monospace;
+      font-size: 0.78rem;
+      max-height: 150px;
+      overflow-y: auto;
+      color: var(--secondary-text-color);
+    }
+  </style>
+</head>
+<body class="dark">
+  <div class="sim-bar">
+    <button onclick="setSim('REST_DOWN', 0)">REST_DOWN</button>
+    <button onclick="setSim('SEEK_LEADIN', 33.2)">SEEK_LEADIN</button>
+    <button onclick="setSim('PLAYING', 33.34, '33 1/3 RPM')">PLAYING 33⅓</button>
+    <button onclick="setSim('PLAYING', 45.01, '45 RPM')">PLAYING 45</button>
+    <button onclick="setSim('CUED_UP', 33.33)">CUED_UP</button>
+    <button onclick="setSim('FAULT', 0)">FAULT</button>
+    <button onclick="setOffline()">OFFLINE</button>
+    <button onclick="document.body.classList.toggle('dark')">Toggle Light/Dark</button>
+  </div>
+
+  <div class="card-wrap">
+    <lit5v-turntable-card id="card"></lit5v-turntable-card>
+  </div>
+
+  <div id="log">Service call log:</div>
+
+  <script type="module" src="../dist/lit5v-turntable-card.js"></script>
+  <script type="module">
+    const P = 'mitsubishi_lt_5v_turntable';
+    const states = {
+      [`sensor.${P}_tonearm_state`]: { state: 'PLAYING', attributes: {} },
+      [`sensor.${P}_platter_rpm`]: { state: '33.34', attributes: {} },
+      [`binary_sensor.${P}_fault`]: { state: 'off', attributes: { reason: 'None' } },
+      [`sensor.${P}_firmware_version`]: { state: '1.18', attributes: {} },
+      [`sensor.${P}_ip_address`]: { state: '192.168.1.34', attributes: {} },
+      [`select.${P}_target_speed`]: { state: '33 1/3 RPM', attributes: {} },
+      [`switch.${P}_repeat_mode`]: { state: 'off', attributes: {} },
+      [`number.${P}_motor_reduction_ratio`]: { state: '41.56', attributes: {} },
+    };
+
+    const card = document.getElementById('card');
+    const logEl = document.getElementById('log');
+
+    function log(msg) {
+      const line = document.createElement('div');
+      line.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
+      logEl.prepend(line);
+    }
+
+    const hass = {
+      states,
+      callService(domain, service, data) {
+        log(`${domain}.${service} -> ${JSON.stringify(data)}`);
+        if (domain === 'select' && service === 'select_option') {
+          states[`select.${P}_target_speed`].state = data.option;
+        } else if (domain === 'switch') {
+          states[`switch.${P}_repeat_mode`].state = service === 'turn_on' ? 'on' : 'off';
+        } else if (domain === 'number' && service === 'set_value') {
+          states[`number.${P}_motor_reduction_ratio`].state = String(data.value);
+        } else if (domain === 'button') {
+          if (data.entity_id.endsWith('_panic_stop_return_to_rest')) {
+            window.setSim('REST_DOWN', 0);
+            return;
+          }
+          if (data.entity_id.endsWith('_cue_lift')) {
+            const cur = states[`sensor.${P}_tonearm_state`].state;
+            window.setSim(cur === 'PLAYING' ? 'CUED_UP' : 'PLAYING', 33.33);
+            return;
+          }
+        }
+        card.hass = { ...hass };
+      },
+    };
+
+    window.setSim = (st, rpm, speed) => {
+      states[`sensor.${P}_tonearm_state`].state = st;
+      states[`sensor.${P}_platter_rpm`].state = rpm.toFixed(2);
+      states[`binary_sensor.${P}_fault`] = {
+        state: st === 'FAULT' ? 'on' : 'off',
+        attributes: { reason: st === 'FAULT' ? 'Lead-in seek timeout' : 'None' },
+      };
+      if (speed) states[`select.${P}_target_speed`].state = speed;
+      card.hass = { ...hass };
+    };
+
+    window.setOffline = () => {
+      states[`sensor.${P}_tonearm_state`].state = 'unavailable';
+      states[`sensor.${P}_platter_rpm`].state = 'unavailable';
+      card.hass = { ...hass };
+    };
+
+    card.setConfig({ title: 'Mitsubishi LT-5V' });
+    card.hass = hass;
+  </script>
+</body>
+</html>
