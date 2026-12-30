@@ -4,7 +4,7 @@
 #include <stdbool.h>
 
 #define OTA_TCP_PORT 4242
-#define LIT5V_FIRMWARE_VERSION "1.18"
+#define LIT5V_FIRMWARE_VERSION "1.19"
 
 /**
  * Confirm the currently running firmware image to the RP2350 bootrom

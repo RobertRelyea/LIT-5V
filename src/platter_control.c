@@ -78,11 +78,16 @@ static void __no_inline_not_in_flash_func(write_page_to_flash)(uint32_t offset, 
 #define FF_DUTY_33             33.3f
 #define FF_DUTY_45             48.0f
 
-// PI + optional Quartz-PLL Controller Gains (tuned for belt-drive stability)
+// PI + optional Quartz-PLL + Narrowband PR Harmonic Canceller Gains
 #define DEFAULT_KP_MOTOR       0.055f // % duty per RPM velocity error
 #define DEFAULT_KI_MOTOR       0.060f // % duty per (RPM * s) integral trim
 #define DEFAULT_KPHASE_MOTOR   0.0f   // Disabled by default (belt compliance + PI integrator conflict)
+#define DEFAULT_KR_MOTOR       0.25f  // Narrowband PR gain at belt/platter frequency (tune live via 'kr')
+#define DEFAULT_RES_FREQ_33_HZ 0.49f  // Center freq at 33 1/3 RPM (0.66 Hz @ 45 RPM; covers belt & 1x platter)
+#define DEFAULT_RES_PHASE_DEG  30.0f  // Phase lead (deg) compensating motor+belt+sensor lag at ~0.5 Hz
+#define RES_BANDWIDTH_HZ       0.06f  // +-0.06 Hz -3dB half-bandwidth (rolls off well before ~1.2 Hz resonance)
 #define MAX_I_TERM             25.0f
+#define MAX_RES_TERM           3.0f   // Safety clamp on resonant feedforward duty (%)
 #define MAX_PHASE_ERR_REVS     0.25   // Clamp phase error to +-90 deg motor shaft
 
 // Acceleration ramp limits (% duty per second)
@@ -94,6 +99,13 @@ static float reduction_ratio = DEFAULT_REDUCTION_RATIO;
 static float kp_motor = DEFAULT_KP_MOTOR;
 static float ki_motor = DEFAULT_KI_MOTOR;
 static float kphase_motor = DEFAULT_KPHASE_MOTOR;
+static float kr_motor = DEFAULT_KR_MOTOR;
+static float res_freq_33_hz = DEFAULT_RES_FREQ_33_HZ;
+static float res_phase_deg = DEFAULT_RES_PHASE_DEG;
+static double res_cos_phi = 0.8660254037844386; // cos(30 deg)
+static double res_sin_phi = 0.5;                // sin(30 deg)
+static double res_x1 = 0.0;
+static double res_x2 = 0.0;
 static bool motor_enabled = false;
 static bool closed_loop_enabled = true;
 static float manual_duty_pct = 0.0f;
@@ -116,6 +128,8 @@ static void reset_phase_lock(void)
 {
     phase_locked = false;
     phase_error_revs = 0.0;
+    res_x1 = 0.0;
+    res_x2 = 0.0;
     last_phase_counts = as5600_get_cumulative_counts();
 }
 
@@ -364,6 +378,57 @@ void platter_control_set_phase_gain(float kphase)
                            kphase_motor, kp_motor, ki_motor);
 }
 
+void platter_control_set_resonant_gain(float kr)
+{
+    if (kr < 0.0f) kr = 0.0f;
+    if (kr > 1.0f) kr = 1.0f;
+    kr_motor = kr;
+    if (kr_motor == 0.0f) {
+        res_x1 = 0.0;
+        res_x2 = 0.0;
+    }
+    wireless_serial_printf("[PR] Updated resonant gain -> Kr: %.3f @ %.2f Hz (33 1/3)\n",
+                           kr_motor, res_freq_33_hz);
+}
+
+void platter_control_set_resonant_freq(float freq_33_hz)
+{
+    if (freq_33_hz < 0.20f) freq_33_hz = 0.20f;
+    if (freq_33_hz > 1.00f) freq_33_hz = 1.00f;
+    res_freq_33_hz = freq_33_hz;
+    res_x1 = 0.0;
+    res_x2 = 0.0;
+    wireless_serial_printf("[PR] Updated resonant freq -> %.2f Hz (33 1/3) / %.2f Hz (45)\n",
+                           res_freq_33_hz, res_freq_33_hz * (TARGET_PLATTER_RPM_45 / TARGET_PLATTER_RPM_33));
+}
+
+void platter_control_set_resonant_phase(float phase_deg)
+{
+    if (phase_deg < -90.0f) phase_deg = -90.0f;
+    if (phase_deg > 120.0f) phase_deg = 120.0f;
+    res_phase_deg = phase_deg;
+    double rad = (double)phase_deg * (3.14159265358979323846 / 180.0);
+    res_cos_phi = cos(rad);
+    res_sin_phi = sin(rad);
+    wireless_serial_printf("[PR] Updated phase lead -> %.1f deg (Kr: %.3f @ %.2f Hz)\n",
+                           res_phase_deg, kr_motor, res_freq_33_hz);
+}
+
+float platter_control_get_resonant_gain(void)
+{
+    return kr_motor;
+}
+
+float platter_control_get_resonant_freq(void)
+{
+    return res_freq_33_hz;
+}
+
+float platter_control_get_resonant_phase(void)
+{
+    return res_phase_deg;
+}
+
 float platter_control_get_kp(void)
 {
     return kp_motor;
@@ -440,15 +505,33 @@ void __not_in_flash_func(platter_control_tick)(uint32_t dt_ms)
                 last_phase_counts = cur_counts;
             }
 
-            // Anti-windup: only integrate when output is neither saturated nor ramp-clamped during spin-up
+            // Anti-windup: integrate whenever output is neither saturated nor ramp-clamped
             if (current_duty > 0.0f && current_duty < 100.0f && !ramp_clamped) {
                 integrator += (ki_motor * motor_error * dt_sec);
                 if (integrator > MAX_I_TERM) integrator = MAX_I_TERM;
                 if (integrator < -MAX_I_TERM) integrator = -MAX_I_TERM;
             }
 
+            // Narrowband Quasi-PR harmonic canceller (targets 1x belt / 1x platter ripple)
+            float res_term = 0.0f;
+            if (phase_locked && kr_motor > 0.0f && !ramp_clamped) {
+                double f_res = (double)res_freq_33_hz;
+                if (target_speed == TURNTABLE_SPEED_45) {
+                    f_res *= (double)(TARGET_PLATTER_RPM_45 / TARGET_PLATTER_RPM_33);
+                }
+                double w0 = 2.0 * 3.14159265358979323846 * f_res;
+                double wc = 2.0 * 3.14159265358979323846 * (double)RES_BANDWIDTH_HZ;
+                double dx1 = (w0 * res_x2) + (2.0 * wc * ((double)motor_error - res_x1));
+                res_x1 += dx1 * (double)dt_sec;
+                res_x2 -= (w0 * res_x1) * (double)dt_sec;
+
+                res_term = kr_motor * (float)(res_cos_phi * res_x1 + res_sin_phi * res_x2);
+                if (res_term > MAX_RES_TERM) res_term = MAX_RES_TERM;
+                if (res_term < -MAX_RES_TERM) res_term = -MAX_RES_TERM;
+            }
+
             float p_term = kp_motor * motor_error;
-            commanded_duty = feedforward + p_term + integrator + phase_term;
+            commanded_duty = feedforward + p_term + integrator + phase_term + res_term;
         } else {
             // Open-loop soft spin-up to feedforward baseline
             reset_phase_lock();

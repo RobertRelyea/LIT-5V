@@ -114,14 +114,20 @@ bool platter_control_is_closed_loop(void);
 void platter_control_set_manual_duty(float duty_pct);
 
 /**
- * Set or get closed-loop PI + Quartz-PLL phase gains (Kp, Ki, Kphase).
+ * Set or get closed-loop PI + Quartz-PLL + narrowband resonant canceller gains.
  */
 void platter_control_set_pi_gains(float kp, float ki);
 void platter_control_set_phase_gain(float kphase);
+void platter_control_set_resonant_gain(float kr);
+void platter_control_set_resonant_freq(float freq_33_hz);
+void platter_control_set_resonant_phase(float phase_deg);
 float platter_control_get_kp(void);
 float platter_control_get_ki(void);
 float platter_control_get_phase_gain(void);
 float platter_control_get_phase_error_deg(void);
+float platter_control_get_resonant_gain(void);
+float platter_control_get_resonant_freq(void);
+float platter_control_get_resonant_phase(void);
 
 /**
  * Periodic control loop tick (called at 100 Hz / 10 ms).

@@ -36,7 +36,8 @@ Observed during testing on our RP2350 **A2** silicon:
   - Under room lights, `TRACK_IN` saturated near the 4095 (3.3 V) ADC ceiling while `TRACK_OUT` stayed low, leaving < 80 counts of positive headroom (trapped inside the ±79 deadband so inward tracking couldn't engage). Verify carriage light shroud/cover and/or adjust photodiode load resistors so both channels stay centered (~1000–2500 ADC) under ambient room lighting.
 - [ ] **Platter speed wow & supply-sag hardware checks**
   - Add a **1000 µF – 2200 µF** (≥ 25 V) bulk electrolytic capacitor across the motor controller's 12 V supply input so tonearm transport motor pulses during playback don't sag the platter motor rail.
-  - Inspect drive belt (uniform thickness, no glaze/creases, clean pulley), disassemble platter & spindle bearing assembly to clean out old hardened grease, and re-lubricate with light machine/sewing oil to minimize the ~1.8 s (1x platter rev) periodic load bump.
+  - [x] Disassembled platter/sub-platter, verified clean spindle shaft & tight bearing housing, cleaned with 99.9% IPA, and re-lubed with Singer sewing machine oil.
+  - [ ] Replace dormant/kinked drive belt (ordered; DFT confirmed dominant `0.50 Hz` @ 33⅓ / `0.64 Hz` @ 45 RPM belt-loop peak beating against `1×` platter rotation), then re-evaluate `kr` (0 vs tuned for 1× platter) and optional belt-off vertical static balancing.
 
 ---
 

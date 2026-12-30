@@ -66,6 +66,9 @@ static void print_help(void)
     console_printf("  kp <val>    : Set platter PI proportional gain (default: 0.055)\n");
     console_printf("  ki <val>    : Set platter PI integral gain (default: 0.060)\n");
     console_printf("  kph <val>   : Set platter Quartz-PLL phase gain (default: 0.0)\n");
+    console_printf("  kr <val>    : Set narrowband PR harmonic canceller gain (default: 0.25)\n");
+    console_printf("  fr <hz>     : Set PR canceller base frequency at 33 1/3 RPM (default: 0.49)\n");
+    console_printf("  prp <deg>   : Set PR canceller phase lead in degrees (default: 30.0)\n");
     console_printf("  z           : Manually re-zero tonearm tracking sensor offset\n");
     console_printf("  s           : Toggle target speed (33 1/3 vs 45 RPM)\n");
     console_printf("  d <pct>     : Set manual open-loop duty cycle (e.g. 'd 40')\n");
@@ -202,6 +205,15 @@ static void handle_serial_char(int c)
             } else if (strncmp(line_buf, "kph ", 4) == 0) {
                 float kph = (float)atof(&line_buf[4]);
                 platter_control_set_phase_gain(kph);
+            } else if (strncmp(line_buf, "kr ", 3) == 0) {
+                float kr = (float)atof(&line_buf[3]);
+                platter_control_set_resonant_gain(kr);
+            } else if (strncmp(line_buf, "fr ", 3) == 0) {
+                float fr = (float)atof(&line_buf[3]);
+                platter_control_set_resonant_freq(fr);
+            } else if (strncmp(line_buf, "prp ", 4) == 0) {
+                float prp = (float)atof(&line_buf[4]);
+                platter_control_set_resonant_phase(prp);
             } else {
                 console_printf("Unknown command: '%s'. Type '?' for help.\n", line_buf);
             }
